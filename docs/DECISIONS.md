@@ -3013,3 +3013,334 @@ GDD 4.1 (the Touch column), 17.4, and D-016.
   at pixels: the views were checked by eye, in pictures and a recording
   made under Xvfb (`--write-movie`).
 
+## D-072 (the owner, 2026-11-27) What each thing does, what to do now, and one gearbox
+
+- **Context.** The owner, after playing with D-071's labels: "more guidance
+  needed still, the effects of each item is not clear and i do not know how
+  i am supposed to stop at the checkpoint. also the gearbox ui is different
+  for the prologue and the game". Same standing as D-071: for the stage
+  with placeholder art, and off with `hints_enabled`.
+- **What each item does.** A line `item.<id>.effect` for each of the 32
+  items, written from GDD 7.4 to 7.7 in plain words with the numbers a
+  tester wants (what it gives, what it takes). The label under the pointer
+  shows it: on an item in the cabin, also one that works by itself and has
+  no ritual (`DriveSim.hint_at` now names the item that sits at an anchor);
+  and on what a stop offers ("Buy this", then "Turbo: ...").
+- **What to do now** (`Guide`, shown by `HintView` at the top of the view).
+  From the snapshot alone, one to three rows:
+  - the prologue's step (`prologue.step.N`: these lines existed and were
+    never shown; the prologue had only its pulsing ring);
+  - a checkpoint: the queue ("first gear, the right button is the brake");
+    "You are next. Stop at the bar: hold the brake until the car stands
+    still just before it" once nobody of the queue is ahead (the soldier
+    sets off only for a car standing within the bar's stop zone, which
+    nothing said); the soldier's walk with its seconds and what to hide
+    and where (the glovebox must be open first); the paper he wants, where
+    it is, and the one next step (the window's crank, the glovebox, the
+    letter, carrying it to the window), with the banknotes as the other
+    way out; the wave through;
+  - pulled over by a Patrol; at a stop (how to buy, how to leave); the
+    street of the Arrival and its key; the phone ringing at Dawn; a
+    passenger leaning across the lever.
+  The pointer on the wheel's rim is labelled too (grip, steer, brake).
+- **One gearbox.** The gate and its diagram were the same in the prologue
+  and the night; what differed is the task. The prologue begins in second
+  and asks for third, which is a dog-leg (up to neutral, across, up), and
+  nothing drew that; the night begins in third, where every shift a player
+  first tries is straight. The diagram now shows the gear the moment asks
+  for (`Guide.gear_wanted`: third in the prologue's step, first in a
+  checkpoint's queue): its slot ringed and beating, and the way there
+  drawn along the slots from where the lever is.
+- **Tests.** T-DATA-01 holds that every ritual, gesture, FLICK way and
+  item has its words and every prologue step its instruction (+158
+  checks). T-BOT-01 drives a checkpoint with the bot and holds the guide's
+  order (queue, bar, soldier, paper, through), that every row is a line,
+  and that first gear is asked for in the queue (+5).
+- **Not done.** No guidance for the Storm, the fork's two roads, the Exit
+  or a Tailgater (signs, sounds and the mirror say those; say so if they
+  do not). The Arabic table has the new ids with no text, as every line
+  has until a writer fills it.
+
+## D-073 (the owner, 2026-11-28) Dev mode
+
+- **Context.** The owner: "give me the option to run the game in dev mode,
+  where different parts of the game are accessible without having to go
+  through the whole thing each time." GDD 13.9 lists debug keys F1 to F8
+  and the command-line arguments; of the keys only F1 and F7 had been
+  built (PROGRESS: "Debug keys F3 to F8 ... left for M10").
+- **How it is started.** `--dev` after `--` (`godot --path . -- --dev`).
+  Without it nothing of this is there: no entry at the title, no keys.
+- **The dev menu** (`DevView`), an entry at the title. One click starts:
+  the prologue; the wedding room; a whole night at any of the seven Tables,
+  unlocked or not; one leg of any of the nine kinds, over and over; the
+  Checkpoint, the Storm, Dawn or the Arrival; a stop of any of the seven
+  kinds. Chosen once for whatever is started: the act, a leg's modifier, a
+  set piece's modifier, the seed, cash, items by id, a passenger, and who
+  drives (you, or the bot at one of its three skills). It hands the drive
+  scene a DriveContext, as the wedding room does: the scene now reads
+  `leg`, `boss`, `give`, `ride`, `bot` and the seed from the context it is
+  given, and from the command line only when started bare.
+- **A sandbox.** What the dev menu starts never writes the save file
+  (`Game.write_save` keeps it in memory there), and on the way out the
+  profile and the night in progress are read from the file again. Esc in
+  the drive offers "Back to the dev menu".
+- **The keys of GDD 13.9**, in the drive scene, in dev mode only: F2 the
+  tuning panel, F3 the end of the leg (`DriveSim.dev_skip_leg`: the road
+  cleared, the car 60 m short of the end; not at a checkpoint, which is a
+  bar and a soldier and no distance), F4 +50 cash, F5 an item by id, F6
+  Nerves, F8 half speed. F1 and F7 are as they were, with or without dev.
+- **The tuning panel** (`TuningPanel`; GDD 13.9: "Live tuning panel for
+  every value in tuning.json, with export"). Every constant by group with
+  its unit, typed as JSON, filtered by a word. A change is the session's:
+  it is in the game's data until the game quits and `data/tuning.json` is
+  never written. The simulation reads its numbers when it is built, so a
+  change made in the drive scene begins the scene again; made at the dev
+  menu it holds for whatever is started next. "Export" writes the table,
+  shaped as the file is, to `tuning_export.json` in the user folder.
+  "Live" is therefore "from the next start", not mid-tick: making every
+  system re-read its constants while it runs is a larger change than this
+  asked for.
+- **A stop on demand** (`DriveSim.dev_stop`): the night is put at a stop
+  and, the save point having put it back as generated, the stop is then
+  made the kind asked for.
+- **Tests.** T-STOP-01 +52 checks: a night put at each of the seven kinds
+  of stop, the refusals (no night, no such stop, already stopped), F3's
+  skip and that a checkpoint is not skipped, and that `--dev` is a flag
+  the game knows. The menu and the panel are checked by a scripted walk
+  under Xvfb, not by a test.
+
+
+## D-074 (the owner, 2026-11-28) Wipers, drift from the road, and never a sealed wall in fourth
+
+- **Context.** After a first evening with dev mode the owner raised three
+  things "to discuss before changing anything": the wipers are needed far
+  too often; the drift that is always to the right "doesn't feel great";
+  "being stuck in traffic is no fun at all, maybe there should always be
+  enough gaps in the cars to cut between if you are good enough?" Options
+  were laid out with what other games do; the owner then decided each. The
+  three decisions change sentences of the GDD. Those sentences are amended
+  in `docs/GDD.md`, each marked "(amended by the owner, D-074)" with what
+  it said before: 4.6 (wipers), 5.4 (the crown, the 3.4 s sentence), 6.3
+  (stuck wiper), 9.1 (rain), 9.2 (a sixth rule), 12.5 (hands-off measure),
+  18 (T-GEN-04). It is the first time the GDD's text has been changed.
+- **A principle of the owner's, to keep for every design question after
+  this.** "It makes much more sense to have the danger coming from the road
+  so attention is required, not just routine ... overly repetitive tasks
+  ruin immersion if not careful, something to keep in mind as we solve
+  further design problems." A task whose only cost is that it comes round
+  again is a chore; what asks for his hand should be something he can see
+  coming and choose how to meet.
+
+### 1. Wipers
+
+- **Decided.** "Lengthen by 12-18, but a random amount in between, and
+  interpolate non-linear so it gets blurrier slower at the start before
+  ramping up."
+- **Built.** A sweep clears the glass for `wiper_clear_time` 15 s plus or
+  minus `wiper_clear_spread` 3 s, drawn anew at every sweep. The blur is
+  (time since the sweep / that length) to the power `wiper_blur_power`
+  2.5: 6% a third of the way through, 18% at half, 57% at four fifths. The
+  draw comes from the Telling's seed and the count of sweeps, not from a
+  stream of the simulation, so nothing else of a seed moves. A stuck wiper
+  gives 7 s (it was 3 of 6: half; now a little under half of the mean).
+- **The bot** sweeps when the blur reaches `bot_wipe_at_blur` 0.15, as a
+  player who waits until he notices.
+- **Tests brought to the rule** (none loosened: each holds the new numbers
+  as tightly as it held the old): T-LEG-03, T-FAULT-02, T-ITEM-BASE,
+  T-ADAPT-*, T-BOT-01. T-LEG-03's registry text says 12 to 18 s.
+
+### 2. Drift from the road
+
+- **Decided.** Of the four alternatives the owner took the third and the
+  fourth: drift from the road and not from the car, and a crown that
+  varies. Not taken: drift only while the hand is off the wheel; a wander.
+- **Built: the road leans by stretches.** A leg begins flat for
+  `camber_lead_m` 200 m. After that come stretches of `camber_length_m`
+  250 to 500 m, each flat, leaning right or leaning left
+  (`camber_weights` 40 : 35 : 25), a leaning one by 60%, 80% or all of
+  `crown_drift` (`camber_leans`). Two stretches running never lean the
+  same way. A lean comes on over `camber_ramp_m` 90 m, and the camera
+  rolls with it (`camber_view_roll` 2.5 degrees at a full lean): that is
+  its tell. The plan carries them as `cambers`, drawn from the leg's seed
+  by itself, so the traffic of a seed is what it was.
+- **Built: wake.** Beside a truck or a tanker the air pushes him away
+  from it by up to 0.45 m/s, beside a bus by 0.25 (`wake_push` on the
+  vehicle): full with no air between them, nothing at `wake_gap_m` 1.8 m;
+  fading over `wake_reach_m` 8 m before and after it; scaled by how fast
+  the two pass each other, full from `wake_full_closing_kmh` 40. A
+  vehicle that has just hit him does not also push him with its wake.
+- **What 3.4 s now means.** GDD 5.4 and 12.5 call 3.4 s hands-off "the
+  number that sets the feel". It is kept as the number of a straight that
+  leans fully: T-CAR-01 is unchanged and still exact. On a flat stretch
+  the car holds its lane; that is the point of the decision.
+- **Where the road does not lean.** The Storm, the Checkpoint and the
+  Arrival are flat (their pushes are their own). Dawn takes the leans of
+  its generated road. The prologue and plans made by hand in tests have
+  no `cambers` and lean fully right, as every road once did
+  (`DriveSim.road_camber`), so what was measured on them still is.
+  `DriveSim.lean_everywhere` lets a test put a known lean under the car.
+- **Tests.** T-CAR-05 holds the new rules (328 checks: the stretches, the
+  ramp, the view's roll, the wake by gap, reach and closing speed). Six
+  tests that had assumed a crown always to the right were brought to the
+  new rule; in one the wake pushed the car toward a rail after a hit,
+  which is how "a vehicle that has just hit him" came to be excepted.
+
+### 3. Never a sealed wall in fourth
+
+- **Decided.** "I agree with your skill-gap rule solution": never a wall
+  in third (rule 3, as it was), never a sealed wall in fourth.
+- **What was wrong.** Rule 3 keeps one lane open for a driver in third
+  gear. It says nothing of fourth, and fourth is where the game pays
+  (close calls, time banked). Measured on 420 legs generated as before:
+  in 124 there was no way through in fourth at all; in 237 more the
+  traffic of fourth gear could not be vouched for (below); in 59 there
+  was a way.
+- **Why fourth gear is another road.** A vehicle appears 300 m ahead when
+  he passes its trigger and then moves by the clock. Driven faster, he
+  pulls the vehicles toward him sooner: each is met somewhere else, a
+  beat's cluster is spread over hundreds of metres, and the vehicles
+  "faster than third gear", which third gear never reaches, are caught
+  after all. Those do not stay where a plan of free-running vehicles has
+  them: gaining on them slowly, he finds most of them queued behind
+  something slower (TrafficSim: within `traffic_follow_gap` of the
+  vehicle ahead, a vehicle takes its speed).
+- **Built: rule 6, in the generator.** For every leg of ordinary traffic
+  the generator works out the traffic as a player who holds fourth gear
+  from the start meets it, lane by lane: each vehicle runs free until it
+  is `traffic_follow_gap` behind the one ahead of it, and from there
+  keeps that distance. A vehicle that changes lane is in the way of
+  those behind it only until it has left, so each lane is worked out
+  twice, with those vehicles taken to stay (HELD) and taken never to be
+  there (FREE); every vehicle is somewhere between the two, and its
+  block runs from the one to the other. Through that traffic a second
+  line is kept open, the **skill line** (`skill_path` in the plan): it
+  keeps `gen_skill_margin` 2 m from a vehicle's ends where the planned
+  line keeps 6, and changes lane in `gen_skill_lane_change` 27 m (0.75 s
+  in fourth) where the planned line takes 30 m (1.08 s in third). A beat
+  or a vehicle that would close it is not placed. Also refused, because
+  the working-out does not cover them: a vehicle that would appear
+  within `gen_spawn_clearance` of where another can be then; a merging
+  vehicle that would be held up before he is past it, or that would
+  come within the clearance of a vehicle of the lane it moves into.
+  The melons are laid, for this line, where the truck is when a player
+  in fourth comes within `shed_gap_m` of it.
+- **Where the rule does not hold, and why.** The two-lane road and the
+  Motorcade: there the hold-up is the leg (GDD 9.3: the gap in what
+  comes the other way; the side road). A boss's road: Dawn thins its
+  traffic and has it wait at the last checkpoint, and the traffic of
+  fourth gear does not survive that as the planned line does. The sheep:
+  their gap is timed to be in a lane for third gear (GDD 9.4); in fourth
+  he is there before it is. A leg with a flock has a skill line, and the
+  test drives it as far as the point from which the sheep walk.
+- **What it promises and what it does not.** It promises that the plan
+  holds no sealed wall for a driver who has held fourth from the start.
+  As rule 3 for third gear, it is exact only for that driver: one who
+  has braked meets the traffic elsewhere again. In play it means that
+  walls across all lanes at fourth-gear speeds are no longer drawn, not
+  that every gap he finds is the one that was checked. For the gaps
+  that are not, there is the horn.
+- **The measure.** With the rule: 840 of 840 legs (120 seeds of each of
+  the seven kinds) carry a skill line, and a ghost in fourth gear on it,
+  through the real LegSim, TrafficSim and Collision, touches nothing;
+  T-GEN-04 drives 376 more. The planned line of third gear driven in
+  fourth runs into traffic on 140 of 140.
+- **Cost.** A leg takes about four times as long to generate: 5 to 45 ms
+  for most kinds, about 160 ms for a Rush hour of Act 3 (2 to 3 draws,
+  at most 10 in 30). T-GEN-01's 4,500 legs needed at most 9 draws for
+  one, where `gen_max_attempts` allows 60; none fell back to sparse
+  traffic. `gen_filler_tries` stays 12. The whole suite takes about
+  20 minutes where it took 11.
+- **Tests.** T-GEN-04 (new, registered with this decision). A ghost in
+  fourth on the skill line through the real LegSim, TrafficSim and
+  Collision: 40 seeds of each of the seven kinds, and 96 more legs with
+  sheep, the wedding or the melon truck. It must touch nothing. Beyond
+  the ghost, every vehicle of that traffic is held to the generator's
+  working-out (`LegGenerator.skill_blocks` gives, for a plan, the
+  stretches in which rule 6 has each vehicle beside him): none may be
+  level with him in a lane outside its own blocks, wherever the ghost
+  is; and none may appear on top of another or within the follow gap of
+  one. So the working-out is checked for all of the traffic and not only
+  for what the line happens to pass. Failure cases: no skill line on the
+  two excepted legs nor on a boss's road; the planned line driven in
+  fourth is blocked; a skill line that is missing, of the wrong shape,
+  or has a cone or a wreck on it; a vehicle 60 m from where it was
+  worked out to be. T-GEN-01's checker holds the skill line's shape and
+  that it runs over no hazard on all 4,500 legs. Whether the line clears
+  the traffic is left to the driven check on purpose: arithmetic on the
+  plan alone would be a second copy of the generator's own working-out,
+  and the real traffic is the better judge.
+- **Two things the rule turned up.** Rush hour stopped having more
+  merges than other legs (T-LEG-02): as first built, a merging vehicle
+  closed both lanes for its whole 3 s and had to stay clear of all of
+  the lane it joined, and draws with many merges failed. Now it closes
+  each lane only while it is across it (`gen_skill_side_margin` 0.3 m
+  of air), and what is behind it in the lane it joins may queue behind
+  it, as in the simulation. Rush: 2.85 merges a leg against 2.4 for the
+  next (before the rule 3.55 against 2.4). And T-GEN-01's hand-made
+  "cone on the line" put its cone beside a line that was changing lane
+  there: it now asks the checker where the line is.
+
+### 4. The horn
+
+- **The owner:** "I was not aware the honk was meant to be used this
+  way, the prologue only mentions 'honk for your friend'."
+- **Built.** (1) The guide (D-072) has two more rows, about the nearest
+  vehicle the horn reaches (ahead in his lane, within `horn_range`) that
+  is slower than his gear drives. If the horn would move it now (it
+  yields and a lane beside it is free): "sound the horn". If it would
+  not (a truck, a bus, or nothing free beside it) and he has come down
+  to its speed behind it, give or take `guide_stuck_kmh` 5: "the horn
+  will not move it: change lane, or brake". Nothing once the vehicle has
+  begun to move over. `DriveSim.held_up()`; the horn's own rule was split
+  into `ItemSim.horn_reaches` and `horn_lane_for` so that the guide and
+  the horn cannot disagree. (2) The label under the pointer says what
+  the horn does, and what each of the other nine controls that are
+  always in the car does (`hint.effect.*`): D-072 had done this for
+  items only. (3) The prologue's fourth step adds: "On the road, the
+  horn moves cars and taxis out of your lane."
+- **Kept short, by the owner's principle.** As first built, the rows
+  came up whenever anything slower was within 40 m: on a Rush hour that
+  was 19 of 25 frames sampled, a line that only repeats. Now the horn's
+  row is a lesson: it is shown until the horn has moved
+  `guide_horn_lessons` 2 vehicles for him that night, and then no more.
+  The other row is shown only while he is stuck (8 of 25 frames for a
+  novice bot boxed in on the same road, none while he is moving freely).
+- **Tests.** T-ITEM-BASE +64 checks: what holds him up by kind of
+  vehicle, range, speed and gear; stuck or only closing; the loud horn;
+  the lesson and its end; the guide's rows; the words under the pointer.
+
+### 5. Whether the tests would notice
+
+- Two new mutant lists: `tools/mutants/fourth.py` (rule 6: 21) and
+  `tools/mutants/road.py` (the lean, the wake, the wipers, the horn and
+  its guide: 44). Twelve lived at first. Four of the road's got a check
+  each in T-CAR-05 (not every lean is a full one; another seed leans
+  another way; what a boss reserved stays flat; no wake straight behind
+  a truck). Of rule 6's, a ghost that touches nothing proved too coarse
+  a judge: six mutants that left a vehicle somewhere other than worked
+  out lived, because the line did not happen to pass there. Hence the
+  three additions to T-GEN-04 named above (every vehicle held to its
+  blocks; no queue from the start; more legs with a modifier's own
+  traffic), which killed four, and two plans made by hand for the last
+  two, a merger that would be held up, which no generated leg showed in
+  840. All 65 are now killed. Two entries of the car's list, stale since
+  the crown became the road's lean, were rewritten. 1,080 mutants in 24
+  lists apply to the code as it is.
+- **The bot's numbers** (`artifacts/balance.json`, made again: 84
+  Tellings, 4 seeds a skill at each Table). 53 won, 26 late, 5 wrecked;
+  before these changes 39, 44 and 1. All three changes take time and
+  trouble off the night: fewer reaches for the wipers, no lean to hold
+  against on a flat stretch, fewer walls to wait behind. The expert at
+  the Drivers' Table now wins 4 of 4 (GDD 12.5 wants 40% to 60%), the
+  competent bot 4 of 4 (15% to 30%), and the hand is off the wheel 7% of
+  the time (25% to 40% wanted; it was 8%). The wins were above target
+  before; they are further above now. Four of the five wrecks are the
+  novice at Noor's Table in Act 3, on Tailgater legs, after 25 hits in
+  four nights: it used to arrive late there instead. No wreck came from
+  one event. Nothing was tuned in answer: how hard the night should be
+  after these changes is for the owner to say once it has been played
+  (NEEDS OWNER in PROGRESS).
+- Not listed, because equivalent: the generator keeps the skill line at
+  every beat and vehicle it places and once more over the whole leg, so
+  dropping either one of the two changes how many draws a leg takes and
+  not what comes out.

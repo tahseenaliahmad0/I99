@@ -27,6 +27,8 @@ extends RefCounted
 ## compared byte for byte, and run by LegSim.
 
 const EVENT_TYPES: PackedStringArray = ["HAZARD", "CLUSTER", "SLOWPOKE"]
+## Salt of the draws that lay a road's leans (D-074).
+const CAMBER_SALT: int = 7411
 ## Beats that put nothing beside the player.
 const QUIET_TYPES: PackedStringArray = ["CALM", "CURVE", "GUST"]
 const KMH_TO_MS: float = 1.0 / 3.6
@@ -43,6 +45,9 @@ const MAX_CHANGES: int = 48
 const EPSILON: float = 0.0001
 ## For a search that may end in any lane.
 const ANY_LANE: int = -99
+## The two ways the traffic of fourth gear's frame is worked out (rule 6).
+const HELD: int = 0
+const FREE: int = 1
 
 
 ## One vehicle of the plan, in the par frame.
@@ -62,6 +67,7 @@ class Planned:
 	## Share of his own speed at which the player gains on it (0 or less: never).
 	var closing: float = 0.0
 	var half_length: float = 0.0
+	var half_width: float = 0.0
 	## Counts toward the leg's traffic density.
 	var counted: bool = true
 	## The stretches of the player's progress during which it is beside him:
@@ -76,9 +82,42 @@ class Planned:
 	var lanes_mask: int = 0
 	## The player's progress at which it is behind him for good.
 	var passed: float = 0.0
+	## The same three for a player who holds fourth gear (rule 6): the share
+	## of his speed at which he gains on it, its blocks, and where it is passed
+	## if nothing holds it up.
+	var skill_closing: float = 0.0
+	var skill_blocks: Array[Vector3] = []
+	var skill_blocks_known: bool = false
+	var skill_passed: float = 0.0
+	## In that frame it may come up behind a slower vehicle of its lane before
+	## he reaches it: his progress when it does (INF: never), and the vehicle
+	## it then stays behind. Twice: as far back as it can be (HELD) and as far
+	## ahead (FREE); the two differ only where a vehicle that changes lane is
+	## in the way of it for a while.
+	var skill_catch: PackedFloat64Array = PackedFloat64Array([INF, INF])
+	var skill_holder: Array[Planned] = [null, null]
+	## It is part of the plan (not one being tried for a place in it).
+	var placed: bool = false
 
 	func gap_at(progress: float) -> float:
 		return ahead - closing * (progress - trigger)
+
+	## The share of his speed at which a player in third gear (or, with
+	## `skill`, in fourth) gains on it.
+	func closing_in(skill: bool) -> float:
+		return skill_closing if skill else closing
+
+	func passed_in(skill: bool) -> float:
+		return skill_passed if skill else passed
+
+	## How far ahead of him it is at `progress`, in either frame. It appears
+	## `ahead` in front when he passes `trigger`, whatever his speed.
+	func gap_in(progress: float, skill: bool) -> float:
+		return ahead - closing_in(skill) * (progress - trigger)
+
+	## His progress at which it is `gap` ahead. Only where he gains on it.
+	func progress_in(gap: float, skill: bool) -> float:
+		return trigger + (ahead - gap) / closing_in(skill)
 
 	## The player's progress when he is level with it (INF: never).
 	func meet() -> float:
@@ -92,6 +131,34 @@ class Planned:
 
 	func changes_lane() -> bool:
 		return change_to != lane
+
+
+## A line through the leg, in the frame of the player it is drawn for:
+## where each lane change starts and the lane it leads to.
+class Line:
+	extends RefCounted
+	## True for the skill line: fourth gear's speed, its margin, its lane change.
+	var skill: bool = false
+	var s: PackedFloat64Array = PackedFloat64Array()
+	var lane: PackedInt32Array = PackedInt32Array()
+	## How far along the leg it has been searched.
+	var target: float = 0.0
+	## Metres of road in which both lanes must be free to change lane on it.
+	var change: float = 0.0
+
+	func take(path: Array) -> void:
+		s = PackedFloat64Array()
+		lane = PackedInt32Array()
+		for entry: Variant in path:
+			var pair: Array = entry
+			s.append(GameData.as_float(pair[0]))
+			lane.append(GameData.as_int(pair[1]))
+
+	func to_path(digits: float) -> Array:
+		var path: Array = []
+		for index: int in s.size():
+			path.append([snappedf(s[index], digits), lane[index]])
+		return path
 
 
 var _data: GameData
@@ -130,6 +197,8 @@ var _start_lane: int = 0
 var _sparse: bool = false
 ## True for the motorcade's side road: no beats, only the two-lane traffic.
 var _detour: bool = false
+## True for a road that is no leg (generate_road: a boss's).
+var _own_road: bool = false
 
 # --- One draw ----------------------------------------------------------------
 var _beats: Array[Dictionary] = []
@@ -143,10 +212,36 @@ var _melons: Dictionary = {}
 var _motorcade: Dictionary = {}
 ## Blocks that are not vehicles (hazards, chicanes, the flock, melons): (lane, from, to).
 var _fixed: Array[Vector3] = []
-## The planned line: where each lane change starts, and the lane it leads to.
-var _path_s: PackedFloat64Array = PackedFloat64Array()
-var _path_lane: PackedInt32Array = PackedInt32Array()
-var _path_target: float = 0.0
+## The planned line of rule 3 (third gear) and the skill line of rule 6
+## (fourth gear).
+var _line: Line = Line.new()
+var _skill_line: Line = Line.new()
+## Rule 6 holds on this road: never a sealed wall in fourth (D-074). Not on
+## the two-lane road nor behind the Motorcade, whose hold-up is the leg.
+var _skill: bool = false
+var _skill_pace: float = 0.0
+var _skill_ms: float = 0.0
+var _skill_margin: float = 0.0
+var _follow_gap: float = 0.0
+## The traffic of fourth gear's frame has to be worked out again (a vehicle
+## was added, taken away or slowed), and whether it stands as planned.
+var _skill_dirty: bool = true
+var _skill_sound: bool = true
+## One bit per lane whose traffic has changed since it was last worked out,
+## the lanes as they were worked out (vehicles that keep their lane, in the
+## order they appear), and which of them stand as the model has them.
+var _skill_stale: int = 0
+var _skill_lanes: Array[Array] = []
+var _skill_lane_sound: PackedByteArray = PackedByteArray()
+## Half the length of the longest vehicle there is, and half the width of
+## the widest.
+var _longest_half: float = 0.0
+var _widest_half: float = 0.0
+## Blocks that are not vehicles and differ between the frames (the melons lie
+## where the truck was when he came near it): those of third gear, and those
+## of fourth, which are worked out with its traffic.
+var _par_fixed: Array[Vector3] = []
+var _skill_fixed: Array[Vector3] = []
 ## Vehicles the leg should carry (beats may not exceed it).
 var _density_goal: int = 0
 ## Vehicles slowed while fitting others in, and the speeds they had: undone
@@ -182,7 +277,11 @@ var _late_share: float = 0.0
 ##     "gusts":   [ { "s", "dir" } ],
 ##     "zones":   [ { "kind", "s", "length", ... } ],
 ##     "flock", "melons", "motorcade": {} or what that encounter needs,
-##     "path":    [ [s, lane], ... ]  a line through the leg that meets nothing }
+##     "path":    [ [s, lane], ... ]  a line through the leg that meets nothing,
+##     "skill_path": the same for a player who holds fourth gear from the
+##                   start (rule 6, D-074): it touches nothing, but passes
+##                   closer and changes lane in less road. [] on a road
+##                   where the rule does not hold (two-lane, the Motorcade) }
 ##
 ## `twist` is a Twist a guest will throw in (GDD 11.3: "injects a modifier
 ## beat"): { "modifier": a modifier with a stretch of its own (sheep, the
@@ -208,11 +307,61 @@ static func generate(data: GameData, leg_id: String, act: int, leg_seed: int, mo
 ## are stretches { kind, s, length, lane } kept for what the boss puts there:
 ## no beat is laid in one, no vehicle is beside him in one, and the planned
 ## line runs through it in `lane`.
+##
+## Rule 6 is not kept on such a road, and its plan carries no skill line:
+## the boss does with the traffic what it will (Dawn thins it, and has it
+## wait at the last checkpoint), and the traffic of fourth gear's frame
+## does not survive that as the planned line of third gear does.
 static func generate_road(data: GameData, road: Dictionary, act: int, road_seed: int, reserved: Array = []) -> Dictionary:
 	var generator: LegGenerator = LegGenerator.new()
 	generator._setup(data, road, act, "")
 	generator._reserved = reserved
+	generator._own_road = true
 	return generator._generate(GameData.as_string(road.get("id")), road_seed)
+
+
+## Where a plan's vehicles are for a player who holds fourth gear from the
+## start, as rule 6 works it out (the plan itself carries only the line that
+## was kept open through them): { "sound": the traffic stands as worked out,
+## "blocks": for each of the plan's spawns, in their order, the stretches of
+## his progress during which it is beside him, [ [lane, from, to], ... ] }.
+## For tests and tools.
+static func skill_blocks(data: GameData, plan: Dictionary) -> Dictionary:
+	var generator: LegGenerator = LegGenerator.new()
+	generator._setup(data, data.record("legs", GameData.as_string(plan.get("leg"))), GameData.as_int(plan.get("act"), 1), GameData.as_string(plan.get("modifier")))
+	generator._skill = true
+	generator._melons = GameData.as_dict(plan.get("melons"))
+	for entry: Variant in GameData.as_array(plan.get("spawns")):
+		var spawn: Dictionary = GameData.as_dict(entry)
+		var planned: Planned = Planned.new()
+		var type: Dictionary = data.record("vehicles", GameData.as_string(spawn.get("vehicle")))
+		planned.vehicle = GameData.as_string(spawn.get("vehicle"))
+		planned.lane = GameData.as_int(spawn.get("lane"))
+		planned.change_to = GameData.as_int(spawn.get("change_to"), planned.lane)
+		planned.change_gap = GameData.as_float(spawn.get("change_gap"))
+		planned.late = GameData.as_bool(spawn.get("late"))
+		planned.direction = GameData.as_int(spawn.get("direction"), 1)
+		planned.role = GameData.as_string(spawn.get("role"))
+		planned.half_length = GameData.as_float(type.get("length")) * 0.5
+		planned.half_width = GameData.as_float(type.get("width")) * 0.5
+		planned.speed = GameData.as_float(spawn.get("speed"))
+		planned.closing = 1.0 - float(planned.direction) * planned.speed / generator._par
+		planned.trigger = GameData.as_float(spawn.get("trigger_s"))
+		planned.ahead = GameData.as_float(spawn.get("ahead"))
+		planned.placed = true
+		generator._refresh(planned)
+		generator._planned.append(planned)
+	generator._skill_all_stale()
+	generator._resolve_skill()
+	var blocks: Array = []
+	for planned: Planned in generator._planned:
+		var own: Array = []
+		if generator._skill_sound:
+			for block: Vector3 in generator._blocks_of(planned, true):
+				if block.z > block.y:
+					own.append([int(block.x), block.y, block.z])
+		blocks.append(own)
+	return {"sound": generator._skill_sound, "blocks": blocks}
 
 
 ## The plan as text, the same for the same plan on every machine (T-GEN-02).
@@ -247,6 +396,20 @@ func _setup(data: GameData, leg: Dictionary, act: int, modifier_id: String) -> v
 	_beats_end = _leg_length - GameData.as_float(_leg.get("tail_m"), _tuning.f("leg_tail"))
 	_margin = _tuning.f("gen_block_margin")
 	_change_length = _tuning.f("gen_lane_change")
+	_skill_pace = _tuning.fi("gear_speeds", _tuning.i("gen_skill_gear") - 1)
+	_skill_ms = _skill_pace * KMH_TO_MS
+	_skill_margin = _tuning.f("gen_skill_margin")
+	_follow_gap = _tuning.f("traffic_follow_gap")
+	_longest_half = 0.0
+	_widest_half = 0.0
+	for type: Dictionary in _data.records("vehicles"):
+		_longest_half = maxf(_longest_half, GameData.as_float(type.get("length")) * 0.5)
+		_widest_half = maxf(_widest_half, GameData.as_float(type.get("width")) * 0.5)
+	_line = Line.new()
+	_line.change = _change_length
+	_skill_line = Line.new()
+	_skill_line.skill = true
+	_skill_line.change = _tuning.f("gen_skill_lane_change")
 	_clearance = _tuning.f("gen_spawn_clearance")
 	_min_gap = _tuning.f("gen_min_gap")
 	_spawn_ahead = _tuning.f("spawn_ahead")
@@ -268,6 +431,10 @@ func _generate(leg_id: String, leg_seed: int) -> Dictionary:
 	var kind: String = GameData.as_string(GameData.as_dict(_leg.get("special")).get("kind"))
 	# Two-lane and Motorcade take their traffic from their encounter (GDD 9.3).
 	_density_goal = 0 if kind == "two_lane" or kind == "motorcade" else _own_density()
+	# Rule 6 is about traffic he can be stuck in. On those two roads the
+	# hold-up is the encounter itself (the gap in what comes the other way;
+	# the side road).
+	_skill = kind != "two_lane" and kind != "motorcade" and not _own_road
 	var attempts: int = _tuning.i("gen_max_attempts")
 	var total: int = attempts + _tuning.i("gen_sparse_attempts")
 	var attempt: int = 0
@@ -309,10 +476,7 @@ func _to_plan(leg_id: String, leg_seed: int, attempts: int) -> Dictionary:
 	spawns.sort_custom(_by_trigger)
 	_hazards.sort_custom(_by_s)
 	_gusts.sort_custom(_by_s)
-	var path: Array = []
-	for index: int in _path_s.size():
-		path.append([_round(_path_s[index]), _path_lane[index]])
-	var plan: Dictionary = _plan_of(leg_id, leg_seed, attempts, spawns, path)
+	var plan: Dictionary = _plan_of(leg_id, leg_seed, attempts, spawns, _line.to_path(0.001))
 	if not _twist_zone.is_empty():
 		plan["twist"] = _twist_in(spawns)
 	return plan
@@ -360,13 +524,61 @@ func _plan_of(leg_id: String, leg_seed: int, attempts: int, spawns: Array[Dictio
 		"spawns": spawns,
 		"hazards": _hazards,
 		"curves": _curves,
+		"cambers": lay_cambers(_tuning, leg_seed, _leg_length, _leg_length, _reserved),
 		"gusts": _gusts,
 		"zones": _zones,
 		"flock": _flock,
 		"melons": _melons,
 		"motorcade": _motorcade,
 		"path": path,
+		"skill_path": _skill_line.to_path(0.001) if _skill else [],
 	}
+
+
+## How a road leans, stretch by stretch (D-074): [ { "s", "length", "lean" } ],
+## lean the share of crown_drift it pushes with, + toward the right. It
+## begins flat for camber_lead_m; then stretches of camber_length_m follow
+## one another, each flat, leaning right or leaning left by camber_weights,
+## a leaning one by one of camber_leans; never two leans the same way in a
+## row without a flat between; the road past `leans_end` and whatever a
+## boss has reserved are flat.
+##
+## Drawn from the road's seed by itself, not from the generator's stream:
+## the traffic of a seed is the traffic it was before roads leaned.
+static func lay_cambers(tuning: Tuning, road_seed: int, length: float, leans_end: float, reserved: Array = []) -> Array:
+	var out: Array = []
+	var random: RandomNumberGenerator = Rng.seeded(Rng.derive(road_seed, CAMBER_SALT))
+	var shortest: float = tuning.fi("camber_length_m", 0)
+	var longest: float = tuning.fi("camber_length_m", 1)
+	var weights: PackedFloat64Array = tuning.floats("camber_weights")
+	var leans: PackedFloat64Array = tuning.floats("camber_leans")
+	var total: float = 0.0
+	for weight: float in weights:
+		total += weight
+	var at: float = tuning.f("camber_lead_m")
+	var end: float = minf(leans_end, length)
+	var last: float = 0.0
+	while at < end and total > 0.0 and not leans.is_empty():
+		var stretch: float = minf(random.randf_range(shortest, longest), end - at)
+		var draw: float = random.randf() * total
+		var side: float = 0.0
+		if draw >= weights[0]:
+			side = 1.0 if draw < weights[0] + weights[1] else -1.0
+		var lean: float = side * leans[random.randi_range(0, leans.size() - 1)]
+		if side != 0.0 and side == last:
+			# The same way twice running would be one long lean: a flat between.
+			lean = 0.0
+		var kept: bool = lean != 0.0 and stretch >= shortest * 0.5
+		for entry: Variant in reserved:
+			var zone: Dictionary = GameData.as_dict(entry)
+			var from: float = GameData.as_float(zone.get("s"))
+			if at < from + GameData.as_float(zone.get("length")) and at + stretch > from:
+				kept = false
+		if kept:
+			out.append({"s": snappedf(at, 0.001), "length": snappedf(stretch, 0.001), "lean": lean})
+		last = signf(lean) if kept else 0.0
+		at += stretch
+	return out
 
 
 static func _by_trigger(a: Dictionary, b: Dictionary) -> bool:
@@ -409,10 +621,15 @@ func _reset() -> void:
 	_melons = {}
 	_motorcade = {}
 	_fixed = []
+	_par_fixed = []
+	_skill_fixed = []
+	_skill_all_stale()
 	_slowed = []
 	_slowed_speed = PackedFloat64Array()
-	_set_path([[0.0, _start_lane]])
-	_path_target = 0.0
+	_line.take([[0.0, _start_lane]])
+	_line.target = 0.0
+	_skill_line.take([[0.0, _start_lane]])
+	_skill_line.target = 0.0
 
 
 func _draw() -> bool:
@@ -437,12 +654,9 @@ func _draw() -> bool:
 		_add_crosswind()
 		if not _match_density(kind):
 			return false
-	# The whole leg once more, from scratch: rule 3.
-	var path: Array = _search(0.0, _start_lane, _leg_length, ANY_LANE)
-	if path.is_empty():
+	# The whole leg once more, from scratch: rule 3, and rule 6.
+	if not _whole_lines():
 		return false
-	_set_path(path)
-	_path_target = _leg_length
 	if kind == "motorcade" and not _detour:
 		if not _plan_motorcade(special):
 			return false
@@ -715,9 +929,12 @@ func _fill_beat(type: String, template: Dictionary, start: float, length: float)
 			var slowed_before: int = _slowed.size()
 			if _place_template(template, start, shift, focus, mirror):
 				var span: Vector2 = _blocks_span(planned_before, fixed_before)
-				if span.y <= span.x or _repair_path(span.x, span.y, true):
+				if (span.y <= span.x or _repair_path(_line, span.x, span.y, true)) and _skill_holds(true):
 					return true
 			_undo_slowing(slowed_before)
+			for index: int in range(planned_before, _planned.size()):
+				_planned[index].placed = false
+				_skill_touch(_planned[index])
 			_planned.resize(planned_before)
 			_fixed.resize(fixed_before)
 			_hazards.resize(hazards_before)
@@ -817,6 +1034,7 @@ func _plan_vehicle(vehicle: String, lane: int, speed: float, meet: float, direct
 	planned.change_to = lane
 	planned.direction = direction
 	planned.half_length = GameData.as_float(_data.record("vehicles", vehicle).get("length")) * 0.5
+	planned.half_width = GameData.as_float(_data.record("vehicles", vehicle).get("width")) * 0.5
 	_set_speed(planned, speed, meet)
 	return planned
 
@@ -837,10 +1055,17 @@ func _set_speed(planned: Planned, speed: float, meet: float) -> void:
 ## or place has been set.
 func _refresh(planned: Planned) -> void:
 	planned.blocks_known = false
+	planned.skill_blocks_known = false
+	if planned.placed:
+		_skill_touch(planned)
 	planned.lanes_mask = _lane_bit(planned.lane) | _lane_bit(planned.change_to)
 	planned.passed = _leg_length
 	if planned.closing > 0.0:
 		planned.passed = planned.progress_at(-(planned.half_length + _car_length * 0.5 + _margin))
+	planned.skill_closing = 1.0 - float(planned.direction) * planned.speed / _skill_pace
+	planned.skill_passed = _leg_length
+	if planned.skill_closing > 0.0:
+		planned.skill_passed = planned.progress_in(-_reach(planned, true), true)
 
 
 func _lane_bit(lane: int) -> int:
@@ -855,6 +1080,7 @@ func _plan_fast(vehicle: String, lane: int, speed: float, trigger: float, ahead:
 	planned.lane = lane
 	planned.change_to = lane
 	planned.half_length = GameData.as_float(_data.record("vehicles", vehicle).get("length")) * 0.5
+	planned.half_width = GameData.as_float(_data.record("vehicles", vehicle).get("width")) * 0.5
 	planned.speed = speed
 	planned.closing = 1.0 - speed / _par
 	planned.trigger = trigger
@@ -874,6 +1100,8 @@ func _place(planned: Planned) -> bool:
 		_undo_slowing(mark)
 		return false
 	_planned.append(planned)
+	planned.placed = true
+	_skill_touch(planned)
 	return true
 
 
@@ -959,22 +1187,27 @@ func _slow_to(planned: Planned, speed: float) -> void:
 func _conflict(a: Planned, b: Planned) -> bool:
 	if a.direction != b.direction:
 		return false
+	return _conflict_in(a, b, false)
+
+
+## The same in either frame, for two vehicles that each run free.
+func _conflict_in(a: Planned, b: Planned, skill: bool) -> bool:
 	var need: float = a.half_length + b.half_length + _clearance
-	var until: float = minf(maxf(a.passed, b.passed), _leg_length)
+	var until: float = minf(maxf(a.passed_in(skill), b.passed_in(skill)), _leg_length)
 	if a.lane == a.change_to and b.lane == b.change_to:
 		# Both keep their lane.
 		if a.lane != b.lane:
 			return false
-		return _too_close(a, b, maxf(a.trigger, b.trigger), until, need)
+		return _too_close(a, b, maxf(a.trigger, b.trigger), until, need, skill)
 	for pass_index: int in 2:
 		if pass_index == 1 and a.lane == a.change_to:
 			break
 		var lane: int = a.lane if pass_index == 0 else a.change_to
 		if b.lane != lane and b.change_to != lane:
 			continue
-		var from: float = maxf(_enters(a, lane), _enters(b, lane))
-		var to: float = minf(until, minf(_leaves(a, lane), _leaves(b, lane)))
-		if _too_close(a, b, from, to, need):
+		var from: float = maxf(_enters(a, lane, skill), _enters(b, lane, skill))
+		var to: float = minf(until, minf(_leaves(a, lane, skill), _leaves(b, lane, skill)))
+		if _too_close(a, b, from, to, need, skill):
 			return true
 	return false
 
@@ -982,11 +1215,11 @@ func _conflict(a: Planned, b: Planned) -> bool:
 ## Are two vehicles within `need` metres of each other, centre to centre, at
 ## any time while the player goes from `from` to `to`? Two that are pulling
 ## apart need only gen_min_gap between them: the one behind is never held up.
-func _too_close(a: Planned, b: Planned, from: float, to: float, need: float) -> bool:
+func _too_close(a: Planned, b: Planned, from: float, to: float, need: float, skill: bool) -> bool:
 	if from > to:
 		return false
-	var first: float = (a.ahead - a.closing * (from - a.trigger)) - (b.ahead - b.closing * (from - b.trigger))
-	var last: float = (a.ahead - a.closing * (to - a.trigger)) - (b.ahead - b.closing * (to - b.trigger))
+	var first: float = a.gap_in(from, skill) - b.gap_in(from, skill)
+	var last: float = a.gap_in(to, skill) - b.gap_in(to, skill)
 	var room: float = need
 	if (first > 0.0) == (last > 0.0) and absf(last) > absf(first) + EPSILON:
 		room = a.half_length + b.half_length + _min_gap
@@ -994,56 +1227,87 @@ func _too_close(a: Planned, b: Planned, from: float, to: float, need: float) -> 
 
 
 ## The player's progress from which a vehicle is in `lane`.
-func _enters(planned: Planned, lane: int) -> float:
+func _enters(planned: Planned, lane: int, skill: bool) -> float:
 	if lane == planned.lane:
 		return planned.trigger
-	return _change_start(planned)
+	return _change_start(planned, skill)
 
 
 ## The player's progress at which a vehicle has left `lane` (INF: never).
-func _leaves(planned: Planned, lane: int) -> float:
+func _leaves(planned: Planned, lane: int, skill: bool) -> float:
 	if lane == planned.change_to:
 		return INF
-	return _change_end(planned)
+	return _change_end(planned, skill)
 
 
 ## The player's progress when a lane-changing vehicle starts to signal.
-func _change_start(planned: Planned) -> float:
-	if planned.closing <= 0.0:
+func _change_start(planned: Planned, skill: bool = false) -> float:
+	if planned.closing_in(skill) <= 0.0:
 		return INF
-	return maxf(planned.progress_at(planned.change_gap), planned.trigger)
+	return maxf(planned.progress_in(planned.change_gap, skill), planned.trigger)
 
 
-func _change_end(planned: Planned) -> float:
+func _change_end(planned: Planned, skill: bool = false) -> float:
 	var signal_time: float = _late_signal_time if planned.late else _signal_time
-	return _change_start(planned) + (signal_time + _change_time) * _par_ms
+	return _change_start(planned, skill) + (signal_time + _change_time) * (_skill_ms if skill else _par_ms)
 
 
-## Metres ahead of or behind the player within which a vehicle is beside him.
-func _reach(planned: Planned) -> float:
-	return planned.half_length + _car_length * 0.5 + _margin
+## Metres ahead of or behind the player within which a vehicle is beside
+## him: on the skill line he passes closer.
+func _reach(planned: Planned, skill: bool = false) -> float:
+	return planned.half_length + _car_length * 0.5 + (_skill_margin if skill else _margin)
 
 
 ## The stretches of the player's progress during which a vehicle is beside
-## him, per lane: Vector3(lane, from, to).
-func _blocks_of(planned: Planned) -> Array[Vector3]:
-	if planned.blocks_known:
+## him, per lane: Vector3(lane, from, to). With `skill`, for a player who
+## holds fourth gear: he gains on it faster, so he is level with it sooner
+## and for less road, and he reaches some that third gear never does.
+func _blocks_of(planned: Planned, skill: bool = false) -> Array[Vector3]:
+	if skill:
+		if _skill_dirty:
+			_resolve_skill()
+		if planned.skill_blocks_known:
+			return planned.skill_blocks
+	elif planned.blocks_known:
 		return planned.blocks
 	var out: Array[Vector3] = []
-	planned.blocks = out
-	planned.blocks_known = true
-	if planned.lane == SHOULDER_LANE or planned.closing <= 0.0:
+	if skill:
+		planned.skill_blocks = out
+		planned.skill_blocks_known = true
+		if _in_skill_lane(planned):
+			# Where it can be for him: from where he is level with it if it
+			# has been held up all it can be, to where he is past it if not.
+			var from_held: float = _skill_reaches(planned, _reach(planned, true), HELD)
+			var to_free: float = _skill_reaches(planned, -_reach(planned, true), FREE)
+			if from_held < INF and to_free > from_held:
+				out.append(Vector3(float(planned.lane), from_held, to_free))
+			return out
+	else:
+		planned.blocks = out
+		planned.blocks_known = true
+	if planned.lane == SHOULDER_LANE or planned.closing_in(skill) <= 0.0:
 		return out
-	var reach: float = _reach(planned)
-	var from: float = planned.progress_at(reach)
-	var to: float = planned.progress_at(-reach)
+	var reach: float = _reach(planned, skill)
+	var from: float = planned.progress_in(reach, skill)
+	var to: float = planned.progress_in(-reach, skill)
 	if planned.direction < 0:
 		# The oncoming lane must be left well before an oncoming vehicle arrives.
-		var clear: float = (_par_ms + planned.speed * KMH_TO_MS) * _tuning.f("gen_oncoming_clear_time")
-		from = planned.progress_at(reach + clear)
+		var clear: float = ((_skill_ms if skill else _par_ms) + planned.speed * KMH_TO_MS) * _tuning.f("gen_oncoming_clear_time")
+		from = planned.progress_in(reach + clear, skill)
 	if planned.changes_lane():
-		var change_from: float = _change_start(planned)
-		var change_to: float = _change_end(planned)
+		var change_from: float = _change_start(planned, skill)
+		var change_to: float = _change_end(planned, skill)
+		if skill:
+			# The skill line may run where the vehicle is not: in the lane it
+			# leaves once it is clear of a car in that lane's middle, and in
+			# the lane it moves to until it is nearly beside one there. It
+			# signals, then moves across steadily (TrafficSim).
+			var signal_time: float = _late_signal_time if planned.late else _signal_time
+			var moves_from: float = change_from + signal_time * _skill_ms
+			var across: float = absf(_lane_center(planned.change_to) - _lane_center(planned.lane))
+			var beside: float = planned.half_width + _tuning.f("car_width") * 0.5 + _tuning.f("gen_skill_side_margin")
+			change_to = moves_from + clampf(beside / across, 0.0, 1.0) * _change_time * _skill_ms
+			change_from = moves_from + clampf((across - beside) / across, 0.0, 1.0) * _change_time * _skill_ms
 		if minf(to, change_to) > from:
 			out.append(Vector3(float(planned.lane), from, minf(to, change_to)))
 		out.append(Vector3(float(planned.change_to), maxf(from, change_from), to))
@@ -1117,6 +1381,9 @@ func _stretch_clear(from: float, to: float) -> bool:
 			if block.z > from and block.y < to:
 				return false
 	for block: Vector3 in _fixed:
+		if block.z > from and block.y < to:
+			return false
+	for block: Vector3 in _par_fixed:
 		if block.z > from and block.y < to:
 			return false
 	return true
@@ -1353,8 +1620,9 @@ func _place_melon_truck(zone: Dictionary, modifier: Dictionary) -> bool:
 		return false
 	var shed_to: float = shed_from + shed_time * _par_ms
 	var last_gap: float = maxf(shed_gap - closing * (shed_to - shed_from), 0.0)
+	# (Where they lie for a player in fourth gear: _resolve_skill.)
 	for strewn: int in range(lane, _lanes):
-		_fixed.append(Vector3(float(strewn), shed_from + shed_gap - melon_reach, shed_to + last_gap + melon_reach))
+		_par_fixed.append(Vector3(float(strewn), shed_from + shed_gap - melon_reach, shed_to + last_gap + melon_reach))
 	_melons = {
 		"kind": "melon",
 		"shed_gap": shed_gap,
@@ -1505,11 +1773,8 @@ func _match_density(kind: String) -> bool:
 	var count: int = _counted()
 	if count > _density_goal:
 		return false
-	var whole: Array = _search(0.0, _start_lane, _leg_length, ANY_LANE)
-	if whole.is_empty():
+	if not _whole_lines():
 		return false
-	_set_path(whole)
-	_path_target = _leg_length
 	var types: Array[Dictionary] = _traffic_types()
 	if types.is_empty():
 		return count == _density_goal
@@ -1572,19 +1837,26 @@ func _add_filler(planned: Planned) -> bool:
 	for block: Vector3 in _blocks_of(planned):
 		if _in_zone(block.y, block.z):
 			allowed = false
-		if _path_uses(int(block.x), block.y, block.z):
+		if _path_uses(_line, int(block.x), block.y, block.z):
 			on_path = true
 	if not allowed:
 		_undo_slowing(mark)
 		return false
 	_planned.append(planned)
+	planned.placed = true
+	_skill_touch(planned)
+	var kept: bool = true
 	if on_path:
 		# It is on the planned line: keep it only if the line can go around it.
 		var span: Vector2 = _blocks_span(_planned.size() - 1, _fixed.size())
-		if not _repair_path(span.x, span.y, false):
-			_planned.pop_back()
-			_undo_slowing(mark)
-			return false
+		kept = _repair_path(_line, span.x, span.y, false)
+	# And only if fourth gear still has a way through (rule 6).
+	if not kept or not _skill_holds(false):
+		_planned.pop_back()
+		planned.placed = false
+		_skill_touch(planned)
+		_undo_slowing(mark)
+		return false
 	return true
 
 
@@ -1654,7 +1926,7 @@ func _draw_slow(types: Array[Dictionary]) -> Planned:
 		var reach: float = (GameData.as_float(type.get("length")) * 0.5 + _car_length * 0.5 + _margin) / (1.0 - speed / _par)
 		var free: PackedInt32Array = PackedInt32Array()
 		for candidate: int in _lanes:
-			if not _path_uses(candidate, meet - reach, meet + reach):
+			if not _path_uses(_line, candidate, meet - reach, meet + reach):
 				free.append(candidate)
 		if not free.is_empty():
 			lane = free[_random.randi_range(0, free.size() - 1)]
@@ -1685,33 +1957,387 @@ func _draw_fast(types: Array[Dictionary]) -> Planned:
 
 # --- Rule 3: never a wall ----------------------------------------------------
 
-func _set_path(path: Array) -> void:
-	_path_s = PackedFloat64Array()
-	_path_lane = PackedInt32Array()
-	for entry: Variant in path:
-		var pair: Array = entry
-		_path_s.append(GameData.as_float(pair[0]))
-		_path_lane.append(GameData.as_int(pair[1]))
+## Both lines over the whole leg, from scratch. False if either has no way
+## through: a wall in third (rule 3) or a sealed wall in fourth (rule 6).
+func _whole_lines() -> bool:
+	var path: Array = _search(_line, 0.0, _start_lane, _leg_length, ANY_LANE)
+	if path.is_empty():
+		return false
+	_line.take(path)
+	_line.target = _leg_length
+	if _skill:
+		if _skill_dirty:
+			_resolve_skill()
+		if not _skill_sound:
+			return false
+		var skill_path: Array = _search(_skill_line, 0.0, _start_lane, _leg_length, ANY_LANE)
+		if skill_path.is_empty():
+			return false
+		_skill_line.take(skill_path)
+		_skill_line.target = _leg_length
+	return true
+
+
+# --- Rule 6: never a sealed wall in fourth (D-074) ---------------------------
+#
+# A player who holds fourth gear meets the plan's vehicles at other places,
+# and meets some that third gear never reaches: the ones faster than third
+# gear. Those do not stay where a plan of free-running vehicles has them:
+# with him gaining on them slowly, most come up behind a slower vehicle of
+# their lane before he is there, and queue behind it (TrafficSim: a vehicle
+# within traffic_follow_gap of the one ahead takes its speed). So the
+# traffic of his frame is worked out lane by lane, as it will stand.
+#
+#   - A vehicle appears `ahead` in front of him when he passes its trigger
+#     and runs free at its own speed.
+#   - From the moment it is traffic_follow_gap behind the vehicle ahead of
+#     it in its lane it keeps that distance, whatever that one does.
+#   - Nothing overtakes within a lane, so the order in a lane is the order
+#     in which its vehicles stood when the later of each two appeared.
+#
+# A vehicle that changes lane holds up what is behind it only until it has
+# left. Rather than follow each vehicle through that, every lane is worked
+# out twice: HELD, with those vehicles taken to stay in the lane they leave,
+# and FREE, with them taken never to be there. More in the way only ever
+# holds a vehicle further back, so each is somewhere between the two, and
+# its block runs from where he is level with it in the one to where he is
+# past it in the other.
+#
+# In the lane it moves into, such a vehicle joins the queue where it comes
+# across (HELD; in FREE it is not there): what is behind it there may be
+# held up by it.
+#
+# What that does not cover is kept from happening: no vehicle may appear
+# within the clearance of where another can be then, nor move over into
+# one; and one that changes lane must itself run free until he is past it.
+
+## True for a vehicle that keeps its lane, going his way.
+func _in_skill_lane(planned: Planned) -> bool:
+	return planned.direction > 0 and planned.lane >= 0 and planned.lane < _lanes and not planned.changes_lane()
+
+
+## Centre to centre, how far behind `holder` a vehicle it holds up stays.
+func _held_back(planned: Planned, holder: Planned) -> float:
+	return planned.half_length + holder.half_length + _follow_gap
+
+
+## How far ahead of a player in fourth gear a vehicle is at `progress`, held
+## up or not, in the HELD or the FREE working-out.
+func _skill_gap(planned: Planned, progress: float, model: int) -> float:
+	var offset: float = 0.0
+	var vehicle: Planned = planned
+	while vehicle.skill_holder[model] != null and progress >= vehicle.skill_catch[model]:
+		offset += _held_back(vehicle, vehicle.skill_holder[model])
+		vehicle = vehicle.skill_holder[model]
+	return vehicle.gap_in(progress, true) - offset
+
+
+## His progress in fourth gear at which a vehicle is first no more than
+## `gap` ahead of him (INF: never). It runs free until it is held up, then
+## moves as its holder does, and so on up the queue.
+func _skill_reaches(planned: Planned, gap: float, model: int) -> float:
+	var offset: float = 0.0
+	var vehicle: Planned = planned
+	var piece_from: float = planned.trigger
+	while true:
+		var piece_to: float = vehicle.skill_catch[model] if vehicle.skill_holder[model] != null else INF
+		if piece_to > piece_from:
+			if vehicle.skill_closing > 0.0:
+				var at: float = maxf(vehicle.progress_in(gap + offset, true), piece_from)
+				if at < piece_to:
+					return at
+			elif vehicle.gap_in(piece_from, true) - offset <= gap:
+				return piece_from
+		if vehicle.skill_holder[model] == null:
+			break
+		offset += _held_back(vehicle, vehicle.skill_holder[model])
+		piece_from = maxf(piece_from, piece_to)
+		vehicle = vehicle.skill_holder[model]
+	return INF
+
+
+## Where, from `from` on, `follower` comes up behind `leader`, the vehicle
+## ahead of it in its lane.
+func _skill_catch_up(follower: Planned, leader: Planned, from: float, model: int) -> void:
+	follower.skill_catch[model] = _skill_catch_at(follower, leader, from, model)
+	follower.skill_holder[model] = leader if follower.skill_catch[model] < INF else null
+
+
+## His progress, from `from` on, at which `follower` is first _held_back
+## behind where `leader` is (INF: never).
+func _skill_catch_at(follower: Planned, leader: Planned, from: float, model: int) -> float:
+	var offset: float = _held_back(follower, leader)
+	var vehicle: Planned = leader
+	var piece_from: float = maxf(from, maxf(follower.trigger, leader.trigger))
+	while true:
+		var piece_to: float = vehicle.skill_catch[model] if vehicle.skill_holder[model] != null else INF
+		# On this piece the leader moves as `vehicle` does, `offset` less
+		# what holds the follower back behind `vehicle`.
+		var gaining: float = vehicle.skill_closing - follower.skill_closing
+		if gaining > EPSILON and piece_to > piece_from:
+			var at: float = (vehicle.ahead + vehicle.skill_closing * vehicle.trigger - offset
+					- follower.ahead - follower.skill_closing * follower.trigger) / gaining
+			at = maxf(at, piece_from)
+			if at < piece_to:
+				return at
+		if vehicle.skill_holder[model] == null:
+			break
+		offset += _held_back(vehicle, vehicle.skill_holder[model])
+		piece_from = maxf(piece_from, piece_to)
+		vehicle = vehicle.skill_holder[model]
+	return INF
+
+
+## Entries of a lane's queue, [progress at which it is there, how far ahead
+## it is then, the vehicle, true if it comes in from the next lane]: in the
+## order they come.
+static func _by_entry(a: Array, b: Array) -> bool:
+	var a_at: float = a[0]
+	var b_at: float = b[0]
+	if a_at != b_at:
+		return a_at < b_at
+	var a_gap: float = a[1]
+	var b_gap: float = b[1]
+	return a_gap > b_gap
+
+
+## His progress in fourth gear from which a vehicle that changes lane is in
+## the way of the vehicles of the lane it moves into: when it has moved far
+## enough across to be in front of the widest of them (INF: it never moves).
+func _skill_joins_at(changer: Planned) -> float:
+	var change_from: float = _change_start(changer, true)
+	if change_from == INF:
+		return INF
+	var signal_time: float = _late_signal_time if changer.late else _signal_time
+	var across: float = absf(_lane_center(changer.change_to) - _lane_center(changer.lane))
+	var share: float = clampf((across - changer.half_width - _widest_half) / across, 0.0, 1.0)
+	return change_from + (signal_time + share * _change_time) * _skill_ms
+
+
+## The traffic of the lanes a vehicle is ever in has changed.
+func _skill_touch(planned: Planned) -> void:
+	_skill_dirty = true
+	for lane: int in [planned.lane, planned.change_to]:
+		if lane >= 0 and lane < _lanes:
+			_skill_stale |= 1 << lane
+
+
+func _skill_all_stale() -> void:
+	_skill_dirty = true
+	_skill_stale = (1 << _lanes) - 1
+
+
+## Works out the traffic of fourth gear's frame, in the lanes where it has
+## changed: who is held up behind whom and from where; and where the melons
+## fall. _skill_sound is false if the plan's traffic would not stand as
+## worked out.
+func _resolve_skill() -> void:
+	_skill_dirty = false
+	if _skill_lanes.size() != _lanes:
+		_skill_lanes = []
+		_skill_lane_sound = PackedByteArray()
+		for _lane: int in _lanes:
+			_skill_lanes.append([])
+			_skill_lane_sound.append(1)
+		_skill_stale = (1 << _lanes) - 1
+	var stale: int = _skill_stale
+	_skill_stale = 0
+	for lane: int in _lanes:
+		if (stale & (1 << lane)) != 0:
+			_skill_lanes[lane] = []
+	var changers: Array[Planned] = []
+	for planned: Planned in _planned:
+		if planned.direction < 0 or planned.lane < 0 or planned.lane >= _lanes:
+			continue
+		if planned.changes_lane():
+			changers.append(planned)
+		if (stale & (1 << planned.lane)) != 0:
+			planned.skill_catch[HELD] = INF
+			planned.skill_catch[FREE] = INF
+			planned.skill_holder[HELD] = null
+			planned.skill_holder[FREE] = null
+			planned.skill_blocks_known = false
+			_skill_lanes[planned.lane].append(planned)
+	_skill_sound = true
+	for lane: int in _lanes:
+		if (stale & (1 << lane)) != 0:
+			_skill_lane_sound[lane] = 1 if _resolve_skill_lane(lane, changers) else 0
+		if _skill_lane_sound[lane] == 0:
+			_skill_sound = false
+	_skill_fixed = []
+	if not _skill_sound:
+		return
+	for index: int in changers.size():
+		for other_index: int in range(index + 1, changers.size()):
+			if (changers[index].lanes_mask & changers[other_index].lanes_mask) != 0 and _conflict_in(changers[index], changers[other_index], true):
+				_skill_sound = false
+				return
+
+	# The melons lie from where the truck is when he comes within shed_gap of
+	# it to where it is when the last has fallen (if he is not past it by then).
+	if not _melons.is_empty():
+		for planned: Planned in _planned:
+			if planned.role != "melon_truck":
+				continue
+			var shed_gap: float = _melons["shed_gap"]
+			var shed_time: float = _melons["shed_s"]
+			var soonest: float = _skill_reaches(planned, shed_gap, HELD)
+			var latest: float = _skill_reaches(planned, shed_gap, FREE)
+			if soonest == INF or latest == INF:
+				continue
+			var melon_reach: float = _hazard_reach("melon")
+			var first: float = soonest + shed_gap - planned.half_length
+			var last: float = latest + shed_gap + planned.half_length + planned.speed * KMH_TO_MS * shed_time
+			for strewn: int in range(planned.lane, _lanes):
+				_skill_fixed.append(Vector3(float(strewn), first - melon_reach, last + melon_reach))
+
+
+## One lane of fourth gear's frame: the vehicles that begin in it, and those
+## of `changers` that move into it. False if one would appear on top of
+## where another can be then, or too near it, or move over into one; or if
+## one that changes lane would not run free until he is past it.
+func _resolve_skill_lane(lane: int, changers: Array[Planned]) -> bool:
+	var members: Array = _skill_lanes[lane]
+	var joiners: Array[Planned] = []
+	for changer: Planned in changers:
+		if changer.change_to == lane and _skill_joins_at(changer) < changer.skill_passed:
+			joiners.append(changer)
+	var leaving: bool = false
+	for entry: Variant in members:
+		var member: Planned = entry
+		if member.changes_lane():
+			leaving = true
+	var nobody: Array[Planned] = []
+	if not _skill_queue(members, nobody, FREE):
+		return false
+	if not leaving and joiners.is_empty():
+		# Nothing leaves this lane or comes into it: it can stand one way only.
+		for entry: Variant in members:
+			var member: Planned = entry
+			member.skill_catch[HELD] = member.skill_catch[FREE]
+			member.skill_holder[HELD] = member.skill_holder[FREE]
+		return true
+	if not _skill_queue(members, joiners, HELD):
+		return false
+	for entry: Variant in members:
+		var member: Planned = entry
+		if member.changes_lane() and member.skill_holder[HELD] != null \
+				and member.skill_catch[HELD] < minf(member.skill_passed, _change_end(member, true)):
+			return false
+	return true
+
+
+## Queues the vehicles of a lane behind one another as they come into it.
+## FREE leaves out those that change lane; HELD takes those that leave it to
+## stay, and takes in the `joiners` where each comes across.
+func _skill_queue(members: Array, joiners: Array[Planned], model: int) -> bool:
+	var entries: Array[Array] = []
+	for entry: Variant in members:
+		var member: Planned = entry
+		if model == HELD or not member.changes_lane():
+			entries.append([member.trigger, member.ahead, member, false])
+	for joiner: Planned in joiners:
+		var joins_at: float = _skill_joins_at(joiner)
+		entries.append([joins_at, joiner.gap_in(joins_at, true), joiner, true])
+	entries.sort_custom(_by_entry)
+	# The vehicles of the lane as they stand, the one furthest ahead first;
+	# and which of them came in from the next lane.
+	var order: Array[Planned] = []
+	var joined: Array[Planned] = []
+	for entry: Array in entries:
+		var since: float = entry[0]
+		var ahead: float = entry[1]
+		var joining: Planned = entry[2]
+		var joins: bool = entry[3]
+		var at: int = order.size()
+		for index: int in order.size():
+			var other: Planned = order[index]
+			# One that appears keeps the clearance of the plan; one that
+			# moves over must only not move over into another.
+			var need: float = other.half_length + joining.half_length + (_min_gap if joins else _clearance)
+			var gap: float = _skill_gap(other, since, model)
+			# (In HELD the other may be anywhere up to where FREE has it.)
+			var gap_free: float = gap if model == FREE else _skill_gap(other, since, FREE)
+			if ahead > gap - need and ahead < gap_free + need:
+				return false
+			if at == order.size() and gap < ahead:
+				at = index
+			if gap_free < ahead - (joining.half_length + _longest_half + _clearance):
+				# This one is well behind it, and the rest are behind this one.
+				break
+		order.insert(at, joining)
+		if joins:
+			joined.append(joining)
+		# It, and what is behind it and not yet held up, may now be held up
+		# sooner: front to back, each against the one ahead of it. One that
+		# never comes up behind the one ahead, before or now, moves as it
+		# did, and so does everything behind it.
+		for index: int in range(maxi(at, 1), order.size()):
+			var follower: Planned = order[index]
+			if joined.has(follower):
+				# One that has moved over must run free until he is past it:
+				# then it moves as it did, whatever is ahead of it.
+				if _skill_catch_at(follower, order[index - 1], since, model) < follower.skill_passed:
+					return false
+				if index > at:
+					break
+				continue
+			if follower.skill_catch[model] <= since:
+				continue
+			var held_before: bool = follower.skill_holder[model] != null
+			_skill_catch_up(follower, order[index - 1], since, model)
+			if index > at and not held_before and follower.skill_holder[model] == null:
+				break
+	return true
+
+
+## Rule 6 after the traffic has changed: it stands as the model has it, and
+## the skill line is clear of it, or can be led around what now stands on it.
+## False, with the line untouched, if not.
+func _skill_holds(try_whole: bool) -> bool:
+	if not _skill:
+		return true
+	if _skill_dirty:
+		_resolve_skill()
+	if not _skill_sound:
+		return false
+	var span: Vector2 = Vector2(INF, -INF)
+	for planned: Planned in _planned:
+		for block: Vector3 in _blocks_of(planned, true):
+			if _path_uses(_skill_line, int(block.x), block.y, block.z):
+				span.x = minf(span.x, block.y)
+				span.y = maxf(span.y, block.z)
+	for block: Vector3 in _fixed:
+		if _path_uses(_skill_line, int(block.x), block.y, block.z):
+			span.x = minf(span.x, block.y)
+			span.y = maxf(span.y, block.z)
+	for block: Vector3 in _skill_fixed:
+		if _path_uses(_skill_line, int(block.x), block.y, block.z):
+			span.x = minf(span.x, block.y)
+			span.y = maxf(span.y, block.z)
+	if span.y <= span.x:
+		return true
+	return _repair_path(_skill_line, span.x, span.y, try_whole)
 
 
 ## The lane the planned line is in at `s` (the lane it is moving to, during a change).
 func _lane_on_path(s: float) -> int:
 	var lane: int = _start_lane
-	for index: int in _path_s.size():
-		if _path_s[index] <= s:
-			lane = _path_lane[index]
+	for index: int in _line.s.size():
+		if _line.s[index] <= s:
+			lane = _line.lane[index]
 	return lane
 
 
-## True if the planned line is in `lane` anywhere from `from` to `to`.
-func _path_uses(lane: int, from: float, to: float) -> bool:
-	for index: int in _path_s.size():
-		if _path_lane[index] != lane:
+## True if `line` is in `lane` anywhere from `from` to `to`.
+func _path_uses(line: Line, lane: int, from: float, to: float) -> bool:
+	for index: int in line.s.size():
+		if line.lane[index] != lane:
 			continue
-		var held_from: float = _path_s[index]
+		var held_from: float = line.s[index]
 		var held_to: float = INF
-		if index + 1 < _path_s.size():
-			held_to = _path_s[index + 1] + _change_length
+		if index + 1 < line.s.size():
+			held_to = line.s[index + 1] + line.change
 		if to > held_from and from < held_to:
 			return true
 	return false
@@ -1719,17 +2345,22 @@ func _path_uses(lane: int, from: float, to: float) -> bool:
 
 ## Everything that closes a lane between `from` and `to`, as sorted and
 ## merged stretches per row: from, to, from, to... Row 0 is the oncoming
-## lane, row 1 lane 0, and so on.
-func _closed_rows(from: float, to: float) -> Array[PackedFloat64Array]:
+## lane, row 1 lane 0, and so on. With `skill`, for a player in fourth gear:
+## the vehicles are where he meets them; what stands still is where it is.
+func _closed_rows(skill: bool, from: float, to: float) -> Array[PackedFloat64Array]:
 	var rows: Array[PackedVector2Array] = []
 	for _row: int in _lanes + 1:
 		rows.append(PackedVector2Array())
 	for planned: Planned in _planned:
-		for block: Vector3 in _blocks_of(planned):
+		for block: Vector3 in _blocks_of(planned, skill):
 			var lane: int = int(block.x)
 			if lane >= ONCOMING_LANE and lane < _lanes and block.z > block.y and block.z > from and block.y < to:
 				rows[lane + 1].append(Vector2(block.y, block.z))
 	for block: Vector3 in _fixed:
+		var lane: int = int(block.x)
+		if lane >= ONCOMING_LANE and lane < _lanes and block.z > block.y and block.z > from and block.y < to:
+			rows[lane + 1].append(Vector2(block.y, block.z))
+	for block: Vector3 in (_skill_fixed if skill else _par_fixed):
 		var lane: int = int(block.x)
 		if lane >= ONCOMING_LANE and lane < _lanes and block.z > block.y and block.z > from and block.y < to:
 			rows[lane + 1].append(Vector2(block.y, block.z))
@@ -1748,59 +2379,59 @@ func _closed_rows(from: float, to: float) -> Array[PackedFloat64Array]:
 	return out
 
 
-## Makes the planned line good again after blocks were added between `from`
-## and `to`. Only the part of the line around them is searched anew; if that
-## fails and `try_whole` is set, the whole line. False, with the line
-## untouched, if no line was found.
-func _repair_path(from: float, to: float, try_whole: bool) -> bool:
+## Makes a line good again after blocks were added between `from` and `to`.
+## Only the part of the line around them is searched anew; if that fails and
+## `try_whole` is set, the whole line. False, with the line untouched, if no
+## line was found.
+func _repair_path(line: Line, from: float, to: float, try_whole: bool) -> bool:
 	# Through any zone that begins where the blocks end: its way in must stay open.
 	var reach_to: float = to
 	for zone: Dictionary in _zones:
 		var zone_s: float = zone["s"]
 		var zone_length: float = zone["length"]
-		if zone_s <= to + 2.0 * _change_length and zone_s + zone_length > reach_to:
+		if zone_s <= to + 2.0 * line.change and zone_s + zone_length > reach_to:
 			reach_to = zone_s + zone_length
-	var target: float = minf(maxf(_path_target, reach_to), _leg_length)
+	var target: float = minf(maxf(line.target, reach_to), _leg_length)
 	# The last point before the blocks at which the line is settled in a lane.
 	var first: int = 0
-	for index: int in range(1, _path_s.size()):
-		if _path_s[index] + _change_length > from:
+	for index: int in range(1, line.s.size()):
+		if line.s[index] + line.change > from:
 			break
 		first = index
-	var origin: float = 0.0 if first == 0 else _path_s[first] + _change_length
+	var origin: float = 0.0 if first == 0 else line.s[first] + line.change
 	# The first lane change that begins after the blocks.
 	var last: int = -1
-	for index: int in range(first + 1, _path_s.size()):
-		if _path_s[index] >= to:
+	for index: int in range(first + 1, line.s.size()):
+		if line.s[index] >= to:
 			last = index
 			break
 	var middle: Array = []
 	if origin <= from:
 		if last == -1:
-			middle = _search(origin, _path_lane[first], target, ANY_LANE)
+			middle = _search(line, origin, line.lane[first], target, ANY_LANE)
 		else:
-			middle = _search(origin, _path_lane[first], _path_s[last], _path_lane[last - 1])
+			middle = _search(line, origin, line.lane[first], line.s[last], line.lane[last - 1])
 	if middle.is_empty():
 		if not try_whole:
 			return false
-		var whole: Array = _search(0.0, _start_lane, target, ANY_LANE)
+		var whole: Array = _search(line, 0.0, _start_lane, target, ANY_LANE)
 		if whole.is_empty():
 			return false
-		_set_path(whole)
-		_path_target = target
+		line.take(whole)
+		line.target = target
 		return true
-	var path_s: PackedFloat64Array = _path_s.slice(0, first + 1)
-	var path_lane: PackedInt32Array = _path_lane.slice(0, first + 1)
+	var path_s: PackedFloat64Array = line.s.slice(0, first + 1)
+	var path_lane: PackedInt32Array = line.lane.slice(0, first + 1)
 	for index: int in range(1, middle.size()):
 		var entry: Array = middle[index]
 		path_s.append(GameData.as_float(entry[0]))
 		path_lane.append(GameData.as_int(entry[1]))
 	if last != -1:
-		path_s.append_array(_path_s.slice(last))
-		path_lane.append_array(_path_lane.slice(last))
-	_path_s = path_s
-	_path_lane = path_lane
-	_path_target = target
+		path_s.append_array(line.s.slice(last))
+		path_lane.append_array(line.lane.slice(last))
+	line.s = path_s
+	line.lane = path_lane
+	line.target = target
 	return true
 
 
@@ -1808,9 +2439,11 @@ func _repair_path(from: float, to: float, try_whole: bool) -> bool:
 ## block, ending in `goal_lane` (or ANY_LANE), with as few lane changes as
 ## possible, each made as late as it can be: [[s, lane], ...], the first
 ## entry the origin, then one where each lane change starts. Empty if there
-## is none. A lane change needs both lanes free for gen_lane_change metres.
-func _search(origin: float, origin_lane: int, target: float, goal_lane: int) -> Array:
-	var closed: Array[PackedFloat64Array] = _closed_rows(origin, target)
+## is none. A lane change needs both lanes free for the line's own length
+## of one (gen_lane_change; gen_skill_lane_change on the skill line), and
+## the blocks are those of the line's own frame.
+func _search(line: Line, origin: float, origin_lane: int, target: float, goal_lane: int) -> Array:
+	var closed: Array[PackedFloat64Array] = _closed_rows(line.skill, origin, target)
 	var rows: int = _lanes + 1
 	# The free stretches of each row are the nodes.
 	var node_row: PackedInt32Array = PackedInt32Array()
@@ -1856,7 +2489,7 @@ func _search(origin: float, origin_lane: int, target: float, goal_lane: int) -> 
 		var a_end: int = row_first[row + 1]
 		var b_end: int = row_first[row + 2]
 		while a < a_end and b < b_end:
-			if minf(node_to[a], node_to[b]) - maxf(node_from[a], node_from[b]) >= _change_length - EPSILON:
+			if minf(node_to[a], node_to[b]) - maxf(node_from[a], node_from[b]) >= line.change - EPSILON:
 				edge_a.append(a)
 				edge_b.append(b)
 			if node_to[a] < node_to[b]:
@@ -1903,10 +2536,10 @@ func _search(origin: float, origin_lane: int, target: float, goal_lane: int) -> 
 					continue
 				var begin: float = maxf(maxf(node_from[from_node], node_from[to_node]), ready)
 				var end: float = minf(node_to[from_node], node_to[to_node])
-				if end - begin < _change_length - EPSILON:
+				if end - begin < line.change - EPSILON:
 					continue
-				if begin + _change_length < next[to_node] - EPSILON:
-					next[to_node] = begin + _change_length
+				if begin + line.change < next[to_node] - EPSILON:
+					next[to_node] = begin + line.change
 					via[to_node] = from_node
 					improved = true
 		if not improved:
@@ -1939,7 +2572,7 @@ func _search(origin: float, origin_lane: int, target: float, goal_lane: int) -> 
 		var to_node: int = chain[index]
 		var window_from: float = maxf(node_from[from_node], node_from[to_node])
 		var window_to: float = minf(minf(node_to[from_node], node_to[to_node]), limit)
-		starts[index] = maxf(window_to - _change_length, window_from)
+		starts[index] = maxf(window_to - line.change, window_from)
 		limit = starts[index]
 	var path: Array = [[origin, node_row[chain[0]] - 1]]
 	for index: int in range(1, chain.size()):

@@ -170,6 +170,20 @@ var free_traffic_per_km: float = 0.0
 ## Settings the simulation reads (GDD 17.1).
 var steer_sensitivity: float = 1.0
 var sequential_shift: bool = false
+## Side by side and touching is still beside it, for its wake (rounding).
+const WAKE_TOUCH: float = 0.01
+## held_up(): nothing slower is close ahead in his lane; a vehicle is, and the
+## horn would move it; one is, and the horn would not.
+const HELD_NOT: int = 0
+const HELD_YIELDS: int = 1
+const HELD_STAYS: int = 2
+## How a road leans whose plan does not say (D-074): the bare road outside
+## any leg, and a plan made by hand with no "cambers". Fully to the right,
+## as every road did; every road the game generates says for itself.
+var road_camber: float = 1.0
+## For a test that needs one road whatever was generated: when set, the road
+## leans this much everywhere (NAN: the road is as its plan says).
+var lean_everywhere: float = NAN
 ## The Phantom setting (GDD 17.1): off, there is no flinch and no cramp.
 var phantom_enabled: bool = true
 ## Brake assist (GDD 17.1): "Slows the car when a crash is certain."
@@ -586,6 +600,7 @@ func step(input: DriveInput) -> void:
 		car.edge_touched = CarSim.EDGE_NONE
 		car.wall_touched = false
 	elif not _standing():
+		car.camber = camber_now()
 		car.step(_road_dt, wheel.steer(), gate.gear, _braking, _extra_drift())
 	_step_set_piece()
 	if _auto_indicate:
@@ -1072,6 +1087,31 @@ func exit_slip() -> Vector2:
 	if not run.active or run.stage != RunState.Stage.LEG or stopped or _exit == EXIT_NONE or _exit == EXIT_BEHIND:
 		return Vector2(-1.0, -1.0)
 	return Vector2(_exit_at, _stall_at)
+
+
+## Dev mode (D-073): the night stands at a stop of this kind, now. False
+## when there is no night under way or no such stop.
+func dev_stop(stop_id: String) -> bool:
+	if not run.active or stopped or not data.has_record("stops", stop_id):
+		return false
+	_enter_stop()
+	# The save point has put the night back as it was generated: the stop is
+	# made the one asked for after it.
+	run.stop = stop_id
+	_open_stop(_shady_here)
+	return true
+
+
+## Dev mode, F3 (GDD 13.9: "Skip to the end of the leg"): the road is
+## cleared and the car put `margin` metres short of the leg's end. At a
+## checkpoint there is a bar and a soldier, not a distance: false there,
+## and wherever he is not driving.
+func dev_skip_leg(margin: float) -> bool:
+	if not leg.active or stopped or pulled_over or boss.kind == BossSim.CHECKPOINT:
+		return false
+	traffic.remove_all()
+	car.s = maxf(car.s, leg.length - margin)
+	return true
 
 
 func _enter_stop() -> void:
@@ -2051,10 +2091,14 @@ func snapshot() -> Dictionary:
 		"gesture_kind": gesture.kind,
 		"gesture_progress": gesture.progress,
 		"gesture_anchor": hand.anchor_id(_active_anchor),
+		# How the road leans under him, for the horizon (D-074).
+		"camber": camber_now() if not _standing() else 0.0,
 		# For the label that names a control and says how it is worked: what
 		# a press where the pointer is would begin, and what is being made now.
 		"hint": hint_at(hand.snap_index),
 		"gesture_hint": _hint_in_hand(),
+		# The pointer is on the wheel's rim, with nothing else under it.
+		"on_rim": not hand.pinned and hand.snap_index == HandSim.NO_ANCHOR and space.pointer_on_rim(hand.pointer),
 		"has_fifth": gate.has_fifth,
 		"lever_locked": gate.lock_left > 0.0,
 		"sequential_shift": sequential_shift,
@@ -2081,6 +2125,9 @@ func snapshot() -> Dictionary:
 		"dawn_phase": boss.phase if boss.kind == BossSim.DAWN else 0,
 		"checkpoint_phase": boss.phase if boss.kind == BossSim.CHECKPOINT else 0,
 		"stow_left": boss.stow_left,
+		# The vehicles of the queue still ahead of him in his lane.
+		"queue_ahead": boss.queue_length(clampi(car.lane_of(car.x), 0, car.lanes - 1)) if boss.kind == BossSim.CHECKPOINT else 0,
+		"boss_now": boss.kind if boss.active else "",
 		"wanted": boss.wanted,
 		"papers_delay": boss.delay,
 		"bar_at": boss.bar_at,
@@ -2216,6 +2263,8 @@ func snapshot() -> Dictionary:
 		"wheel_held": passengers.hold,
 		"wheel_held_left": passengers.hold_left,
 		"lever_blocked": passengers.blocks_lever(),
+		"held_up": held_up(),
+		"horn_taught": items.horn_moved >= tuning.i("guide_horn_lessons"),
 		"view_block_right": passengers.view_block_right(),
 		"blessed": passengers.blessed,
 		"hitcher": stop.hitcher if stopped else "",
@@ -2368,9 +2417,76 @@ func _item_snapshots() -> Array[Dictionary]:
 
 # --- Car ---------------------------------------------------------------------
 
-## Every sideways push but the road's crown (GDD 5.4), m/s toward the right.
+## How the road leans where the car is (D-074): what the leg's plan says, a
+## share of crown_drift, + toward the right; `road_camber` on a road whose
+## plan does not say.
+func camber_now() -> float:
+	if not is_nan(lean_everywhere):
+		return lean_everywhere
+	if leg.active and leg.says_camber:
+		return leg.camber_at(car.s)
+	return road_camber
+
+
+## The wake of large vehicles (D-074): one that he passes closely, or that
+## passes him, pushes the car away from itself. Its record's wake_push at
+## no air between them and the full speed between them; less with more air
+## (none at wake_gap_m), with less speed between them, and ahead of its
+## nose or behind its tail (none at wake_reach_m). m/s toward the right.
+## What he is coming up behind, for the guide (D-074): the nearest vehicle
+## the horn reaches (ahead in his lane, within horn_range) that is slower
+## than his gear drives. HELD_YIELDS if the horn would move it out of his
+## way now. HELD_STAYS if it would not (a truck, a bus, or no free lane
+## beside it) and he has come down to its speed behind it: stuck, which is
+## when it is worth telling him why the horn is no use.
+func held_up() -> int:
+	if stopped:
+		return HELD_NOT
+	var nearest: TrafficSim.Vehicle = null
+	for vehicle: TrafficSim.Vehicle in traffic.vehicles:
+		if items.horn_reaches(vehicle) and (nearest == null or vehicle.s < nearest.s):
+			nearest = vehicle
+	if nearest == null or nearest.speed >= car.cruise_speed(gate.gear):
+		return HELD_NOT
+	if nearest.changing or nearest.signalling != 0:
+		# Already on its way out.
+		return HELD_NOT
+	if items.horn_lane_for(nearest) != ItemSim.NO_LANE:
+		return HELD_YIELDS
+	return HELD_STAYS if car.speed <= nearest.speed + tuning.f("guide_stuck_kmh") else HELD_NOT
+
+
+func wake_push() -> float:
+	var reach: float = tuning.f("wake_reach_m")
+	var within: float = tuning.f("wake_gap_m")
+	var full: float = tuning.f("wake_full_closing_kmh")
+	var total: float = 0.0
+	for vehicle: TrafficSim.Vehicle in traffic.vehicles:
+		if vehicle.wake <= 0.0 or vehicle.cc_hit or collision.immunity_left > 0.0:
+			# What has just hit him pushes him as a hit does (GDD 5.6: clear,
+			# and no nearer a rail than a touch leaves him), not as air does.
+			continue
+		var along: float = absf(vehicle.s - car.s) - vehicle.half_length - car.length() * 0.5
+		if along >= reach:
+			continue
+		var gap: float = absf(vehicle.x - car.x) - vehicle.half_width - car.half_width()
+		if gap < -WAKE_TOUCH or gap >= within:
+			# Behind it or ahead of it in its own lane, or too far beside it.
+			continue
+		gap = maxf(gap, 0.0)
+		var strength: float = vehicle.wake * (1.0 - gap / within)
+		if full > 0.0:
+			strength *= clampf(absf(vehicle.closing_speed(car.speed)) / full, 0.0, 1.0)
+		if along > 0.0 and reach > 0.0:
+			strength *= 1.0 - along / reach
+		total += strength if car.x >= vehicle.x else -strength
+	return total
+
+
+## Every sideways push but the road's lean (GDD 5.4), m/s toward the right.
 func _extra_drift() -> float:
 	var push: float = car.curve_push(curve_k) - faults.param(FAULT_PULL, "drift_left", 0.0)
+	push += wake_push()
 	# A gust is the road's: it blows for gust_duration of the road's time, so
 	# under Focus it lasts longer by his clock and carries the car as far as
 	# ever (GDD 7.4). It pushes for a whole number of ticks: for this one while
@@ -3127,7 +3243,16 @@ func _anchor_in_use(anchor: String) -> bool:
 func hint_at(anchor: int) -> Dictionary:
 	if anchor == HandSim.NO_ANCHOR:
 		return {}
-	return _hint_of(_ritual_at(String(hand.anchor_id(anchor))))
+	var at: String = String(hand.anchor_id(anchor))
+	var ritual: Dictionary = _ritual_at(at)
+	if ritual.is_empty():
+		# Nothing to do there now, but something may sit there that works by
+		# itself (a keepsake): it is named all the same.
+		for candidate: ItemSim.Item in items.items:
+			if items.anchor_of(candidate) == at and not items.is_stowed(candidate):
+				return {"ritual": "", "gesture": "", "dirs": [], "amount": 0.0, "item": String(candidate.id)}
+		return {}
+	return _hint_of(ritual)
 
 
 func _hint_of(ritual: Dictionary) -> Dictionary:

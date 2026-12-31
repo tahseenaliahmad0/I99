@@ -20,6 +20,7 @@ func before_each() -> void:
 func test_item_base() -> void:
 	_check_starting_cabin()
 	_check_horn()
+	_check_held_up()
 	_check_wipers()
 	_check_radio()
 	_check_cigarettes()
@@ -112,19 +113,57 @@ func _check_horn() -> void:
 
 func _check_wipers() -> void:
 	_new_sim()
+	# (D-074, the owner: "lengthen by 12-18, but a random amount in between,
+	# and interpolate non-linear so it gets blurrier slower at the start
+	# before ramping up".)
 	var clear: float = tuning.f("wiper_clear_time")
-	check_near(clear, 6.0, 0.000001, "GDD 4.6: a sweep keeps the rain clear for 6 s")
-	_run(clear + 1.0)
+	var spread: float = tuning.f("wiper_clear_spread")
+	var power: float = tuning.f("wiper_blur_power")
+	check_near(clear - spread, 12.0, 0.000001, "a sweep keeps the rain off for 12 s at least")
+	check_near(clear + spread, 18.0, 0.000001, "and 18 s at most")
+	check(power > 1.5, "the blur's curve is well bent (wiper_blur_power %s)" % str(power))
+	_run(clear + spread + 1.0)
 	check_near(_sim.items.rain_blur(), 0.0, 0.000001, "in dry weather nothing blurs the view, sweep or no sweep")
 	check_near(GameData.as_float(_sim.snapshot()["rain_blur"]), 0.0, 0.000001, "and the snapshot says so")
 	_sim.items.raining = true
 	check_near(_sim.items.rain_blur(), 1.0, 0.000001, "in the rain, with no sweep the view is fully blurred")
 	_complete("wipers", Gesture.DIR_UP)
 	check_near(_sim.items.rain_blur(), 0.0, 0.000001, "one sweep clears it")
-	_run(clear * 0.5)
-	check_near(_sim.items.rain_blur(), 0.5, 0.01, "the blur comes back over wiper_clear_time: half at half")
-	_run(clear * 0.5)
+	var lasts: float = _sim.items.wiper_clear_time()
+	check_between(lasts, clear - spread, clear + spread, "the sweep lasts between 12 and 18 s")
+	_run(lasts * 0.25)
+	check_near(_sim.items.rain_blur(), pow(0.25, power), 0.01, "a quarter of the way through, hardly any blur is back")
+	check(_sim.items.rain_blur() < 0.05, "(under a twentieth)")
+	_run(lasts * 0.25)
+	check_near(_sim.items.rain_blur(), pow(0.5, power), 0.01, "half-way, under a quarter of it")
+	_run(lasts * 0.25)
+	check_near(_sim.items.rain_blur(), pow(0.75, power), 0.01, "three quarters through, about half")
+	_run(lasts * 0.25)
 	check_near(_sim.items.rain_blur(), 1.0, 0.01, "and whole at the end")
+	# No two sweeps in a row last the same, every one is in the range, and
+	# the same night gives the same sweeps.
+	var times: PackedFloat64Array = []
+	var twin: DriveSim = DriveSim.new(fresh_data())
+	twin.items.raining = true
+	var same: bool = true
+	var in_range: bool = true
+	var repeats: int = 0
+	for _sweep: int in 12:
+		_complete("wipers", Gesture.DIR_UP)
+		twin.items.complete(twin.data.record("rituals", "wipers"), Gesture.DIR_UP)
+		var now: float = _sim.items.wiper_clear_time()
+		in_range = in_range and now >= clear - spread and now <= clear + spread
+		if not times.is_empty() and is_equal_approx(times[times.size() - 1], now):
+			repeats += 1
+		times.append(now)
+	var widest: float = 0.0
+	for a: float in times:
+		for b: float in times:
+			widest = maxf(widest, absf(a - b))
+	check(in_range, "every one of twelve sweeps lasts between 12 and 18 s")
+	check_eq(repeats, 0, "no two in a row last the same")
+	check(widest > spread, "they are spread over the range (%s s between the shortest and the longest)" % str(snappedf(widest, 0.1)))
+	check_eq(_sim.items.wipes, 13, "(thirteen sweeps have been made)")
 	check_near(GameData.as_float(_sim.snapshot()["rain_blur"]), _sim.items.rain_blur(), 0.000001, "the snapshot carries it for the post effect")
 
 
@@ -510,6 +549,129 @@ func _check_through_the_hand() -> void:
 
 
 # --- Helpers ------------------------------------------------------------------
+
+## What he is coming up behind, and what the guide then says the horn is for
+## (D-074: "i was not aware the honk was meant to be used this way").
+func _check_held_up() -> void:
+	var range_m: float = tuning.f("horn_range")
+	var third: float = tuning.fi("gear_speeds", 2)
+	_new_sim()
+	_cruise(3, 1)
+	check_eq(_sim.held_up(), DriveSim.HELD_NOT, "an empty road holds nobody up")
+	check(not _guide_says("guide.held_up"), "and the guide says nothing of the horn")
+
+	# A slower car close ahead in his lane: the horn would move it.
+	var car: TrafficSim.Vehicle = _sim.traffic.spawn(&"car", 1, _sim.car.s + range_m * 0.5, third - 10.0)
+	check_eq(_sim.held_up(), DriveSim.HELD_YIELDS, "a slower car within horn_range ahead in his lane: the horn would move it")
+	check_eq(GameData.as_int(_sim.snapshot()["held_up"]), DriveSim.HELD_YIELDS, "the snapshot says so")
+	check(_guide_says("guide.held_up.horn"), "the guide says to sound the horn")
+	check(not _guide_says("guide.held_up.around"), "and not to go around")
+	check(data.has_line("guide.held_up.horn") and data.has_line("guide.held_up.around"), "both of the guide's rows have their words")
+	# Once it is on its way out, the guide is quiet.
+	check_eq(_sim.items.horn_moved, 0, "(the horn has moved nobody yet)")
+	_complete("horn")
+	check_eq(_sim.items.horn_moved, 1, "the horn moved one vehicle, and that is counted")
+	check_eq(_sim.held_up(), DriveSim.HELD_NOT, "a car that has begun to move over no longer holds him up")
+	_run(tuning.f("horn_yield_time") + 0.1)
+	check(car.lane != 1, "(it moved over)")
+	check_eq(_sim.held_up(), DriveSim.HELD_NOT, "and nothing does once it is out of his lane")
+
+	# What the horn is for is said until it has moved guide_horn_lessons
+	# vehicles for him, and then no more: a line that came up at every car
+	# would be the routine the owner wants out of the game.
+	var lessons: int = tuning.i("guide_horn_lessons")
+	check(lessons >= 1 and lessons <= 3, "the lesson is a short one (%d)" % lessons)
+	_new_sim()
+	_cruise(3, 1)
+	for lesson: int in lessons:
+		var pupil: TrafficSim.Vehicle = _sim.traffic.spawn(&"car", 1, _sim.car.s + range_m * 0.5, third - 10.0)
+		check(_guide_says("guide.held_up.horn"), "behind car %d the guide still says to sound the horn" % (lesson + 1))
+		_complete("horn")
+		_run(tuning.f("horn_yield_time") + 0.1)
+		_sim.traffic.remove(pupil)
+	_sim.traffic.spawn(&"car", 1, _sim.car.s + range_m * 0.5, third - 10.0)
+	check_eq(_sim.held_up(), DriveSim.HELD_YIELDS, "after that a slower car ahead is still one the horn would move")
+	check(GameData.as_bool(_sim.snapshot()["horn_taught"]), "but he has been taught")
+	check(not _guide_says("guide.held_up"), "and the guide says nothing more of it")
+	# A honk that moves nobody teaches nothing.
+	_new_sim()
+	_cruise(3, 1)
+	_complete("horn")
+	_sim.traffic.spawn(&"truck", 1, _sim.car.s + range_m * 0.5, third - 30.0)
+	_complete("horn")
+	check_eq(_sim.items.horn_moved, 0, "a honk at an empty road or at a truck moves nobody")
+	check(not GameData.as_bool(_sim.snapshot()["horn_taught"]), "and teaches nothing")
+
+	# A truck does not move for the horn; nor does a car with nowhere to go.
+	# The guide says so only once he is stuck behind it: down to its speed,
+	# give or take guide_stuck_kmh. Coming up on it fast he needs no telling.
+	var stuck: float = tuning.f("guide_stuck_kmh")
+	_new_sim()
+	_cruise(3, 1)
+	var truck: TrafficSim.Vehicle = _sim.traffic.spawn(&"truck", 1, _sim.car.s + range_m * 0.5, third - 30.0)
+	check_eq(_sim.held_up(), DriveSim.HELD_NOT, "a truck he is coming up on at speed: not stuck yet, nothing said")
+	check(not _guide_says("guide.held_up"), "(the guide is quiet)")
+	_sim.car.speed = truck.speed + stuck + 0.5
+	check_eq(_sim.held_up(), DriveSim.HELD_NOT, "just over guide_stuck_kmh faster than it: not yet")
+	_sim.car.speed = truck.speed + stuck - 0.5
+	check_eq(_sim.held_up(), DriveSim.HELD_STAYS, "down to its speed behind it: stuck, and the horn would not move it")
+	check(_guide_says("guide.held_up.around"), "the guide says to go around or brake")
+	check(not _guide_says("guide.held_up.horn"), "and not to sound the horn")
+	_new_sim()
+	_cruise(3, 1)
+	var boxed: TrafficSim.Vehicle = _sim.traffic.spawn(&"car", 1, _sim.car.s + 20.0, third - 10.0)
+	_sim.traffic.spawn(&"truck", 0, _sim.car.s + 20.0, third - 10.0)
+	_sim.traffic.spawn(&"truck", 2, _sim.car.s + 20.0, third - 10.0)
+	check_eq(_sim.held_up(), DriveSim.HELD_NOT, "a car with both next lanes taken would not move: nothing said while he closes on it")
+	_sim.car.speed = boxed.speed
+	check_eq(_sim.held_up(), DriveSim.HELD_STAYS, "stuck behind it, the guide says the horn is no use")
+
+	# A loud horn moves the truck too (GDD 7.6).
+	_new_sim()
+	_cruise(3, 1)
+	_sim.give_item(&"loud_horn")
+	_sim.traffic.spawn(&"truck", 1, _sim.car.s + range_m * 0.5, third - 30.0)
+	check_eq(_sim.held_up(), DriveSim.HELD_YIELDS, "with the loud horn a truck ahead would move")
+
+	# Not what is as fast as his gear, beyond the horn's range, beside or behind him.
+	_new_sim()
+	_cruise(3, 1)
+	var fast: TrafficSim.Vehicle = _sim.traffic.spawn(&"car", 1, _sim.car.s + 20.0, third)
+	check_eq(_sim.held_up(), DriveSim.HELD_NOT, "a car as fast as third gear does not hold him up in third")
+	_sim.gate.reset(4)
+	check_eq(_sim.held_up(), DriveSim.HELD_YIELDS, "in fourth it does")
+	_sim.gate.reset(3)
+	fast.s = _sim.car.s + range_m + _sim.car.length() * 0.5 + fast.half_length + 0.5
+	fast.speed = third - 10.0
+	check_eq(_sim.held_up(), DriveSim.HELD_NOT, "a slower car just beyond horn_range does not yet")
+	fast.s -= 1.0
+	check_eq(_sim.held_up(), DriveSim.HELD_YIELDS, "and does just within it")
+	_new_sim()
+	_cruise(3, 1)
+	_sim.traffic.spawn(&"car", 0, _sim.car.s + 20.0, third - 10.0)
+	_sim.traffic.spawn(&"car", 1, _sim.car.s - 20.0, third - 10.0)
+	check_eq(_sim.held_up(), DriveSim.HELD_NOT, "nor one in the next lane, nor one behind him")
+
+	# The nearest one decides: a truck behind a car is not yet his trouble.
+	_new_sim()
+	_cruise(3, 1)
+	_sim.traffic.spawn(&"truck", 1, _sim.car.s + 34.0, third - 30.0)
+	_sim.traffic.spawn(&"car", 1, _sim.car.s + 12.0, third - 30.0)
+	check_eq(_sim.held_up(), DriveSim.HELD_YIELDS, "of two ahead, the nearer one is the one he is held up by")
+
+	# What the horn does is written where the pointer finds it.
+	check(not HintView.effect_of({"ritual": "horn"}, _sim.snapshot()).is_empty(), "the label under the pointer says what the horn does")
+	check(HintView.effect_of({"ritual": "horn"}, _sim.snapshot()).contains(str(roundi(range_m))), "and how far ahead it is heard (horn_range)")
+	for ritual: String in ["wipers", "hazards", "radio_tune", "visor_photo", "slap", "glovebox_toggle", "indicator", "headlights", "window_crank"]:
+		check(not HintView.effect_of({"ritual": ritual}, _sim.snapshot()).is_empty(), "and what %s does" % ritual)
+
+
+func _guide_says(prefix: String) -> bool:
+	for row: Array in Guide.rows(_sim.snapshot(), tuning.f("checkpoint_bribe")):
+		if str(row[0]).begins_with(prefix):
+			return true
+	return false
+
 
 func _new_sim() -> void:
 	_sim = DriveSim.new(fresh_data())
