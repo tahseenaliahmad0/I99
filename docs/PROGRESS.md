@@ -27,6 +27,56 @@ Useful commands:
 | The balance report (GDD 12.5) | `tools/run_balance.sh [seeds per skill per Table] [jobs]`, or a look: `godot --headless --path . --script res://tools/run_balance.gd -- --cells=drivers/expert --seeds=4 --verbose --out=/tmp/b.json` |
 | Screenshot (no GPU here, see D-015) | `xvfb-run -a godot --path . --rendering-method gl_compatibility --rendering-driver opengl3 --audio-driver Dummy ...` |
 
+## For whoever takes this over (2026-12-31)
+
+Written when another model took over the build: what the last one knew that
+was written nowhere else. The project's code and test rules are in
+`docs/CLAUDE.md`. It is under `docs/`, not at the root, so it may not be
+loaded by itself: read it.
+
+- **Where the work is.** On the branch `claude/dazzling-sagan-bi0r2c`. The
+  owner merges it into `main` by pull request. `main` stands at PR 13 and
+  lacks everything since: D-072 (guidance), D-073 (dev mode), D-074
+  (wipers, the road's lean, rule 6, the horn). It holds nothing the branch
+  lacks but the merge commits, and the two merge cleanly. A session begun
+  from `main` before the next merge begins from the older game.
+- **What the owner has asked for, in the conversation.** One builder; no
+  stopping early; no questions: decide by GDD 1.5, record it in
+  `DECISIONS.md`, go on. Never remove or weaken a test to make it pass. No
+  pull request unless asked for. Many-agent workflows only when asked for.
+  Before the design changes of D-074 the owner wanted to talk first and
+  see how other games do it, then decided; each decision is quoted there.
+- **The owner's design principle** (D-074), for every later question of
+  design: danger comes from the road, so that attention is required and
+  not routine; a task that only repeats ruins the immersion.
+- **The owner plays the game** and what they report comes first: D-071 to
+  D-074 are all answers to it. `-- --dev` starts any part of it (D-073).
+- **A fresh clone** needs Godot 4.7.2 as `godot` (D-001), `python3` (the
+  mutation runs), `xvfb-run` (pictures) and, for video only, `ffmpeg`.
+  First `godot --headless --path . --import`, then `tools/check.sh`.
+  Cloned anew on 2026-12-31, it passed every step of the check, all
+  115 tests among them.
+- **Traps that each cost time once:**
+  - `--import` does not report every parse error. After an edit:
+    `godot --headless --path . --script res://tools/parse_check.gd`.
+  - A class that a `--script` tool compiles must name no autoload
+    (`Lines`, `Game`): `CabinView`, `ActionFeedback`, `HandView`,
+    `PointerView`. The tool does not fail, it hangs
+    (which is why `check.sh` gives each step a time limit).
+  - A new constant in `tuning.json` needs its `_units` entry; a new line
+    id goes, in lower case, into both `lines_en.csv` and `lines_ar.csv`
+    (`id,,,true` in the Arabic).
+  - A test that assumes the car drifts right must say so: the road leans
+    by stretches now. `DriveSim.lean_everywhere` sets the lean (D-074).
+  - Changing `src/core` may move traffic for a seed, or make a mutant's
+    text stale. Change a rule and the tools hold it too: the wipers' new
+    rule broke `post_fx_check.gd`, which only the whole check showed.
+- **Not kept.** The scripts that made the owner's demo videos and the
+  one-off probes. A video is the drive scene with `--write-movie out.avi
+  --fixed-fps 30 --quit-after <frames>` under `xvfb-run`, then `ffmpeg`.
+- **Waiting on nothing.** No work is half done. What could come next is
+  under "Next step"; what the owner must judge is under NEEDS OWNER.
+
 ## Current state
 
 - **Milestone:** **All twelve milestones are built** (2026-11-27; the owner: "continue"). M11: the scripted driver of T-WALL-01 (D-067), the DriverBot and the balance runner (D-068). M12: touch, the pause's hotspot, four export presets (D-069). What is left is what a builder alone cannot do, and what was left open on the way: see NEEDS OWNER and the open findings below. M9 to M12 have had no adversarial review (the owner's spend limit ended the workflows on 2026-11-20; "ultracode" is off).
@@ -45,9 +95,9 @@ Useful commands:
   1. `tools/check.sh` must print `CHECK OK`.
   2. Nothing is next in GDD 18's order. What can be taken up, each with a check that fails first: the open findings below; the bot's missing habits (D-068: it does not smoke, sip, answer the phone or a heckle, carry a passenger, take the Motorcade's side road), which stand between its numbers and GDD 12.5's; a balance run of 100 seeds (`tools/run_balance.sh`, some hours); the tells of GDD 17.2 for the milestones before M7 (D-058); V-04 of the M7 views; the menus by touch without the engine's emulated mouse.
   The bot at the wheel: `--bot=novice|competent|expert` on the drive scene, or F7. `BalanceRun.tell(table, skill, seed, buys)` is one Telling's record; `tools/run_balance.gd --cells=drivers/expert --seeds=4 --verbose` a quick look. Touch is `TouchInput` (src/game): `finger_down/moved/up`, then `apply(sim, input)` each tick. A scripted drive for a test is `IdealDriver` (tests/support). A headless tool that needs the autoloads is a loader and a body (`tools/onehand_walk.gd`, `tools/touch_walk.gd`, `tools/subtitles_check.gd`); events are given with `root.push_input(event, true)`.
-  Mutation runs are `python3 tools/mutants.py <test ids> tools/mutants/<list>.py [log]` (one textual change at a time, the tests, the file restored; `MUT_ROOT=<copy>` runs them on a copy of the project, `MUT_ONLY=3,5` a few of them). Every entry of every list applies to the code as it is (checked 2026-11-27); a change to `src/core` can make an entry stale, which `tools/mutants.py` reports instead of running it.
+  Mutation runs are `python3 tools/mutants.py <test ids> tools/mutants/<list>.py [log]` (one textual change at a time, the tests, the file restored; `MUT_ROOT=<copy>` runs them on a copy of the project, `MUT_ONLY=3,5` a few of them). Every entry of every list applies to the code as it is (1,080 in 24 lists, checked 2026-12-31); a change to `src/core` can make an entry stale, which `tools/mutants.py` reports instead of running it.
   Tests for the cabin extend `CabinSuite` (tests/support): `_reach`, `_hold_at`, `_tap_at`, `_flick`, `_carry`, `_drag`, `_crank`, `_wipe`, `_grip`, `_steer`, `_reach_time`, `_scrape_rail`, `_pass_closely`, `_to_quiet_leg`, `_into_stall`, `_leave_stop`, `_begin_quiet_leg`, `_begin_quiet_boss`, `_begin_checkpoint`, `_stand_at_the_bar`, `_drive_on_to_act`, `_into_next_quiet_leg`, `_drive_on_to_boss`, `_drive_on_to_boss_stop`, `_answer_to_a_pull`, `_check_answer_lags`. How items say what they do is D-040 to D-044; stops and pull-overs D-049 and D-055; bosses D-046 to D-048 and D-057, their views D-050; passengers D-051 and D-059; sound, post effects and subtitles D-052 to D-054; the tells' sounds D-058. A `_reach` to the anchor the hand already rests on does not tick: tick once before a gesture that needs the pointer there. A flag set in `BossSim.step_after_car` must be reported after it in the tick (`_step_set_piece`), not in `_report_soldier`, which runs before the car moves.
-- **How long checks take here:** `tools/check.sh` needs about six minutes on an idle machine and three times that beside other work. To go on working while it runs, check a copy: `git archive HEAD | tar x -C <scratch>/chk` and run `tools/check.sh` there (the same for mutation runs, with `MUT_ROOT`). Every test process writes under a folder of its own (`user://test_runs_<pid>`), so several copies can be tested at once. Never wait with `sleep` or a polling loop: start it in the background and read its log when told it is done.
+- **How long checks take here:** `tools/check.sh` needs about 25 minutes since rule 6 (D-074), 20 of them the tests. The tests can be shared out: `run_tests.gd -- --only=<ids>` in four processes at once took under seven minutes on four cores (2026-12-31; T-WALL-01, T-BOT-01, T-GEN-01 and T-HECKLE-01 each in a part of its own). The other steps are the `run_step` lines of `tools/check.sh`, and can be run by themselves; `check.sh` takes no option but `--final`. To go on working while it runs, check a copy: `git archive HEAD | tar x -C <scratch>/chk` and run `tools/check.sh` there (the same for mutation runs, with `MUT_ROOT`). Every test process writes under a folder of its own (`user://test_runs_<pid>`), so several copies can be tested at once. Never wait with `sleep` or a polling loop: start it in the background and read its log when told it is done.
 
 ## Milestones
 
@@ -224,6 +274,13 @@ Things a human must judge or supply. Nothing here blocks the build.
   three ways now: Esc, the hotspot of GDD 4.1 in the top-left corner, and
   the left button held on nothing (D-066, built before the hotspot's row
   of GDD 4.1 was noticed). Say if the third should go.
+- **The GDD's own text was changed** (D-074), for the first time, where the
+  owner's decisions contradict it: 4.6, 5.4, 6.3, 9.1, 9.2, 12.5 and 18,
+  each place marked "amended" or "added" with what it said before. The owner has been
+  told and has not said whether it should stay so, or be put back and live
+  in DECISIONS alone.
+- **D-070 to D-074 have had no review** by a second agent either: their
+  own tests and mutants hold them.
 - **M9 has had no review.** M1 to M8 each had an adversarial review by
   other agents (GDD 1.4); M9 (Tables, heckles, endings, prologue, finale,
   the scenes) was built alone on 2026-11-27 after the spend limit had ended
